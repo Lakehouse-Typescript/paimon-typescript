@@ -1,7 +1,7 @@
 {
   "name": "paimon-typescript",
   "version": "0.1.0",
-  "description": "Read, write and manage Apache Paimon tables in TypeScript and JavaScript.",
+  "description": "Read and write Apache Paimon tables in TypeScript and JavaScript with Parquet and Avro data files.",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {

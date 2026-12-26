@@ -1,6 +1,8 @@
-# paimon-typescript
+# Paimon TypeScript — Apache Paimon tables in Node.js
 
-Read, write, and manage [Apache Paimon](https://paimon.apache.org/) tables in TypeScript and JavaScript. The library runs on Node.js 22.15 or later. It uses native Paimon schemas, snapshots, Avro manifests, and Parquet or Avro data files.
+Read and write Apache Paimon tables in TypeScript and JavaScript with Parquet and Avro data files. On Node.js 22.15 or later, the library works directly with [Apache Paimon](https://paimon.apache.org/) schemas, snapshots, and Avro manifests.
+
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Guide](docs/guide.md) · [CLI](#command-line) · [Compatibility](docs/compatibility.md)
 
 Use append tables for event histories and primary-key tables for the latest version of each record. Keep tables on disk or in S3, and use the in-memory store for tests.
 
