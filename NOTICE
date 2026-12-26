@@ -1,0 +1,7 @@
+paimon-typescript
+Copyright 2026 The paimon-typescript authors
+
+This project implements the Apache Paimon storage format. The manifest
+schemas and compatibility fixtures are derived from Apache Paimon,
+Copyright The Apache Software Foundation, under the Apache License 2.0.
+Apache Paimon and Paimon are trademarks of The Apache Software Foundation.

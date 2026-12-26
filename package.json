@@ -1,0 +1,65 @@
+{
+  "name": "paimon-typescript",
+  "version": "0.1.0",
+  "description": "Read, write and manage Apache Paimon tables in TypeScript and JavaScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./s3": {
+      "types": "./dist/s3.d.ts",
+      "default": "./dist/s3.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs",
+    "NOTICE"
+  ],
+  "bin": {
+    "paimon": "./dist/cli.js",
+    "paimon-ts": "./dist/cli.js",
+    "paimon-typescript": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && npm run build",
+    "test": "npm run build && tsc -p test && node --test 'test/*.test.mjs'",
+    "lint": "oxlint src test parity",
+    "test:java": "npm run build && node parity/interop.mjs"
+  },
+  "keywords": [
+    "paimon",
+    "apache-paimon",
+    "lakehouse",
+    "parquet",
+    "avro",
+    "typescript",
+    "time-travel"
+  ],
+  "dependencies": {
+    "avro-type": ">=0.2.0",
+    "parquet-typescript": ">=0.2.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": ">=3.700.0",
+    "@types/node": ">=22.15.0",
+    "oxlint": ">=1.0.0",
+    "typescript": ">=5.9.0"
+  },
+  "peerDependencies": {
+    "@aws-sdk/client-s3": ">=3.700.0"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-s3": {
+      "optional": true
+    }
+  }
+}

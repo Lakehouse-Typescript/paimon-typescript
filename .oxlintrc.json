@@ -1,0 +1,13 @@
+{
+  "categories": { "correctness": "error" },
+  "plugins": ["oxc", "typescript", "unicorn", "import"],
+  "rules": {
+    "unicorn/no-new-array": "off",
+    "typescript/no-explicit-any": "error",
+    "typescript/consistent-type-imports": "error",
+    "prefer-const": "error",
+    "import/no-duplicates": "error",
+    "eqeqeq": ["error", "always", { "null": "ignore" }],
+    "unicorn/filename-case": ["error", { "case": "kebabCase" }]
+  }
+}

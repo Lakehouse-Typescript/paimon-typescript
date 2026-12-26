@@ -1,0 +1,29 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "id",
+    "type" : "INT NOT NULL"
+  }, {
+    "id" : 1,
+    "name" : "region",
+    "type" : "STRING NOT NULL"
+  }, {
+    "id" : 2,
+    "name" : "label",
+    "type" : "STRING"
+  }, {
+    "id" : 3,
+    "name" : "amount",
+    "type" : "BIGINT"
+  } ],
+  "highestFieldId" : 3,
+  "partitionKeys" : [ "region" ],
+  "primaryKeys" : [ "region", "id" ],
+  "options" : {
+    "bucket" : "3",
+    "file.format" : "parquet"
+  },
+  "timeMillis" : 1798245490791
+}
