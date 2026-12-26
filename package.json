@@ -61,5 +61,13 @@
     "@aws-sdk/client-s3": {
       "optional": true
     }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/paimon-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/paimon-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/paimon-typescript/issues"
   }
 }
