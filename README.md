@@ -97,6 +97,17 @@ npm run test:java
 
 The local suite includes reference fixtures, type inference, crash and conflict handling, snapshot replay, and S3 protocol tests. The Java suite runs separately with a JDK and caches its reference libraries locally.
 
+### Check snapshot publication
+
+Race two local writers against the same snapshot. The fixtures verify that
+one complete snapshot becomes visible and that readers keep the previous
+version if publication fails.
+
+```sh
+npm run build
+node --test test/storage.test.mjs
+```
+
 ## License
 
 [Apache-2.0](LICENSE)
