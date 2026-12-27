@@ -39,7 +39,12 @@ console.log(await shipped.read({ where: { region: 'eu' }, columns: ['id', 'statu
 // [{ id: 7, status: 'shipped' }]
 ```
 
-Each write returns a new table handle. Earlier handles keep their original view. To persist these orders, replace `new MemoryStorage()` with a directory such as `'./warehouse/sales.db/orders'`. Use `await openTable(path)` to reopen it.
+The first read uses the `placed` handle and sees revision 1 even after the
+update. The second uses `shipped`, filters on the partition key and returns
+just `id` and `status`. Pass the handle returned by each write to the next
+step when you want the latest snapshot.
+
+To persist these orders, replace `new MemoryStorage()` with a directory such as `'./warehouse/sales.db/orders'`. Use `await openTable(path)` to reopen it.
 
 For a local installation in another project, run `npm pack` here. In the other project, run `npm install /path/to/paimon-typescript-0.1.0.tgz` using the path of the generated package.
 
