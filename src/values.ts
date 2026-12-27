@@ -70,7 +70,13 @@ export function normalize(type: DataType, v: unknown, name: string): unknown {
 }
 
 export function compare(type: DataType, a: unknown, b: unknown): number {
-  if (a === b) return 0;
+  if (Object.is(a, b)) return 0;
+  if (a === 0 && b === 0) {
+    // Paimon's Float.compare and Double.compare order -0 before +0.
+    const t = base(type);
+    if (t !== 'FLOAT' && t !== 'DOUBLE') return 0;
+    return Object.is(a, -0) ? -1 : 1;
+  }
   if (a == null) return -1;
   if (b == null) return 1;
   if (a instanceof Uint8Array && b instanceof Uint8Array) return Buffer.compare(a, b);

@@ -54,6 +54,28 @@ for (const fileFormat of ['parquet', 'avro']) test(fileFormat + ' nested rows, m
   assert.deepEqual((await table.refresh()).schema, table.schema);
 });
 
+test('floating-point keys distinguish signed zeros in filters, file statistics and deletes', async () => {
+  for (const [fileFormat, id] of [['parquet', s.double()], ['avro', s.float()]]) {
+    const table = await createTable(new MemoryStorage(), { id }, { primaryKey: 'id', fileFormat });
+    const first = await table.upsert([{ id: 0 }, { id: -0 }], { maxRowsPerFile: 1 });
+    assert.deepEqual(await first.get({ id: -0 }), { id: -0 });
+    assert.equal((await first.plan({ where: { id: 0 } })).length, 1);
+    const next = await first.delete({ id: -0 });
+    assert.deepEqual(await next.read(), [{ id: 0 }]);
+    assert.deepEqual(await Array.fromAsync(next.changes(1)), [
+      { kind: 'delete', snapshotId: 2, before: { id: -0 }, after: null },
+    ]);
+  }
+});
+
+test('append changes preserve signed zero when matching duplicate rows', async () => {
+  const table = await createTable(new MemoryStorage(), { value: s.double() });
+  const rows = [{ value: -0 }, { value: 0 }];
+  const first = await table.append(rows);
+  const next = await first.overwrite(rows);
+  assert.deepEqual(await Array.fromAsync(next.changes(1)), []);
+});
+
 test('invalid schemas and rows are rejected before publication', async () => {
   const io = new MemoryStorage();
   const shape = { id: s.int(), label: s.string() };

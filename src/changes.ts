@@ -10,6 +10,8 @@ export type Change<R extends Row> =
 // The schema fixes each value's type, so a byte string, bigint and map have unambiguous encodings.
 function rowId(row: Row): string {
   return JSON.stringify(row, (_, v) => {
+    // JSON would otherwise collapse the two floating-point zeros into one group.
+    if (Object.is(v, -0)) return '-0';
     if (typeof v === 'bigint') return v.toString();
     if (v instanceof Map) return [...v];
     if (v instanceof Uint8Array) return Buffer.from(v).toString('base64');
