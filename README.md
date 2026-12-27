@@ -35,13 +35,17 @@ const shipped = await placed.update({ region: 'eu', id: 7 }, {
 console.log(await placed.get({ region: 'eu', id: 7 }));
 // { id: 7, region: 'eu', status: 'placed', revision: 1n }
 
+const latest = await shipped.get({ region: 'eu', id: 7 });
+console.log(latest?.revision); // 2n
+
 console.log(await shipped.read({ where: { region: 'eu' }, columns: ['id', 'status'] }));
 // [{ id: 7, status: 'shipped' }]
 ```
 
 The first read uses the `placed` handle and sees revision 1 even after the
-update. The second uses `shipped`, filters on the partition key and returns
-just `id` and `status`. Pass the handle returned by each write to the next
+update. Use `get` with both primary key fields to look up one order on
+`shipped`. For all orders in a region, `read` can filter on the partition
+key and return just `id` and `status`. Pass the handle returned by each write to the next
 step when you want the latest snapshot.
 
 To persist these orders, replace `new MemoryStorage()` with a directory such as `'./warehouse/sales.db/orders'`. Use `await openTable(path)` to reopen it.

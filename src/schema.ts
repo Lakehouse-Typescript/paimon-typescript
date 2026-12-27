@@ -112,12 +112,15 @@ export function allFields(fields: DataField[]): DataField[] {
   const result: DataField[] = [];
   function visit(t: DataType) {
     if (typeof t === 'string') return;
-    if (t.fields) result.push(...allFields(t.fields));
+    if (t.fields) visitFields(t.fields);
     if (t.element) visit(t.element);
     if (t.key) visit(t.key);
     if (t.value) visit(t.value);
   }
-  for (const f of fields) { result.push(f); visit(f.type); }
+  function visitFields(children: DataField[]) {
+    for (const f of children) { result.push(f); visit(f.type); }
+  }
+  visitFields(fields);
   return result;
 }
 
