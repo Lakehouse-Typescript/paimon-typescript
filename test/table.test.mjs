@@ -90,6 +90,35 @@ test('append delete rewrites only matching files and partition overwrite preserv
   assert.deepEqual(await third.plan({ where: { seq: 55n } }), []);
 });
 
+test('partition overwrite uses the same batch for removals and replacements', async () => {
+  const first = await (await create(key)).upsert([a, b, c]);
+  const batch = [{ ...updated }];
+  const pending = first.overwritePartitions(batch);
+  batch[0].region = c.region;
+  batch.length = 0;
+  const next = await (await pending).refresh();
+  assert.deepEqual(await next.read({ where: { region: a.region } }), [updated]);
+  assert.deepEqual(await next.read({ where: { region: c.region } }), [c]);
+  assert.equal(await first.count(), 3);
+  assert.equal((await next.overwritePartitions([])).snapshotId, next.snapshotId);
+});
+
+test('batch writes capture nested values before the caller reuses them', async () => {
+  let table = await createTable(new MemoryStorage(), {
+    id: s.int(), data: s.row({ tags: s.array(s.string()), bytes: s.bytes() }),
+  }, { primaryKey: 'id', fileFormat: 'avro' });
+  for (const method of ['append', 'upsert', 'overwrite']) {
+    const row = { id: 1, data: { tags: [method], bytes: Uint8Array.of(42) } };
+    const expected = structuredClone(row);
+    const pending = table[method]([row]);
+    row.id = 2;
+    row.data.tags.length = 0;
+    row.data.bytes.fill(0);
+    table = await pending;
+    assert.deepEqual(await table.read(), [expected]);
+  }
+});
+
 test('projected scans prune files by range and partition while keeping nulls', async () => {
   const io = new MemoryStorage();
   const initial = await createTable(io, { id: s.int(), part: s.nullable(s.string()) }, { partitionBy: 'part' });

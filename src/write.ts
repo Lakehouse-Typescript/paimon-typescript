@@ -7,7 +7,7 @@ import { bucketPath, writeLists, type Entry, type Inventory } from './manifest.j
 import { ids, json, snapshotAt, type Snapshot } from './metadata.js';
 import { keys, optionFields, parquetField, select, validateSchema, type DataField, type Row, type TableSchema } from './schema.js';
 import { component, createFile, type Storage } from './storage.js';
-import { compareRows, normalizeRow } from './values.js';
+import { compareRows } from './values.js';
 
 export interface WriteOptions {
   properties?: Record<string, string>;
@@ -15,6 +15,7 @@ export interface WriteOptions {
   signal?: AbortSignal;
 }
 export interface Mutation { row: Row; kind: number }
+export type Removal = Entry[] | 'all' | 'partitions';
 export interface VersionedRow extends Mutation { sequence: bigint }
 
 export function newer(schema: TableSchema) {
@@ -55,7 +56,7 @@ function groupRows(schema: TableSchema, previous: Inventory, mutations: Mutation
     if (n > (next.get(id) ?? 0n)) next.set(id, n);
   }
   for (const mutation of mutations) {
-    const row = normalizeRow(schema.fields, mutation.row);
+    const row = mutation.row;
     const partition = encodeRow(partitions, row);
     const bucket = bucketFor(bucketKeys, row, count);
     const id = groupKey(partition, bucket);
@@ -130,7 +131,7 @@ export async function assertCurrent(io: Storage, schema: TableSchema, snap?: Sna
 
 export async function commit(
   io: Storage, schema: TableSchema, snap: Snapshot | undefined, previous: Inventory,
-  mutations: Mutation[], remove: Entry[], kind: Snapshot['commitKind'], options: WriteOptions,
+  mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: WriteOptions,
 ): Promise<Snapshot | undefined> {
   validateSchema(schema, true);
   supported(!snap?.indexManifest, 'Writing a table with an index manifest requires index maintenance');
@@ -139,8 +140,14 @@ export async function commit(
   check(!options.properties || Object.values(options.properties).every(x => typeof x === 'string'), 'Expected string properties');
   options.signal?.throwIfAborted();
   await assertCurrent(io, schema, snap);
-  if (!mutations.length && !remove.length) return snap;
+  if (remove === 'all') remove = previous.files;
+  if (!mutations.length && (remove === 'partitions' || !remove.length)) return snap;
   const groups = groupRows(schema, previous, mutations);
+  if (remove === 'partitions') {
+    // Replace exactly the partitions for which we will write data, across all buckets.
+    const partitions = new Set(Array.from(groups.values(), group => group.partition.toString('base64')));
+    remove = previous.files.filter(e => partitions.has(Buffer.from(e._PARTITION).toString('base64')));
+  }
   const changes = remove.map(e => ({ ...e, _KIND: 1 }));
   for (const group of groups.values()) {
     for (let i = 0; i < group.rows.length; i += cap) {

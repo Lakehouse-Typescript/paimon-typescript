@@ -78,6 +78,8 @@ const compacted = await remaining.compact({ maxRowsPerFile: 50000 });
 
 Append tables keep duplicate rows. Updates and deletes rewrite the affected files. On primary-key tables, use `upsert` for whole-row replacements and `update` for patches to non-key fields. A delete writes a tombstone for each matching key. For a key change, delete the previous key and upsert the new row.
 
+`append`, `upsert`, `overwrite`, and `overwritePartitions` capture the batch and its nested values when called. You can reuse the input array, rows, and byte buffers while the write is pending.
+
 `overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering. Write options include `properties` for string commit metadata, `maxRowsPerFile` for output splitting, and an abort `signal`.
 
 ## History, tags and changes

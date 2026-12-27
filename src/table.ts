@@ -1,4 +1,3 @@
-import { encodeRow } from './binary.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diff, type Change } from './changes.js';
 import { check } from './errors.js';
@@ -6,10 +5,10 @@ import { changeSchema, type SchemaChange } from './evolution.js';
 import { applyEntry, deltaEntries, identity, inventory, type DataFile, type Entry, type Inventory } from './manifest.js';
 import { freeze, ids, json, resolveSnapshot, schemaAt, snapshotAt, type OpenOptions, type Snapshot } from './metadata.js';
 import { merged, planFiles, query, scan, type Predicate, type ReadOptions } from './read.js';
-import { newSchema, select, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
+import { newSchema, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
 import { normalizeRow } from './values.js';
-import { assertCurrent, commit, groupKey, type Mutation, type WriteOptions } from './write.js';
+import { assertCurrent, commit, groupKey, type Mutation, type Removal, type WriteOptions } from './write.js';
 
 type Name<R extends Row> = keyof R & string;
 export interface WatchOptions {
@@ -95,7 +94,10 @@ export class Table<R extends Row = Row> {
     return (await this.read({ where: key, limit: 1 }))[0] as R | undefined;
   }
 
-  async #write(mutations: Mutation[], remove: Entry[], kind: Snapshot['commitKind'], options: WriteOptions) {
+  async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: WriteOptions) {
+    options.signal?.throwIfAborted();
+    // Capture caller-owned rows, including nested values, before the first await.
+    for (const mutation of mutations) mutation.row = normalizeRow(this.schema.fields, mutation.row);
     const snap = await commit(this.#io, this.schema, this.snapshot, await this.#files(), mutations, remove, kind, options);
     return new Table<R>(this.#io, this.schema, snap);
   }
@@ -107,15 +109,11 @@ export class Table<R extends Row = Row> {
     return this.append(rows, options);
   }
   async overwrite(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    return this.#write(rows.map(row => ({ row, kind: 0 })), (await this.#files()).files, 'OVERWRITE', options);
+    return this.#write(rows.map(row => ({ row, kind: 0 })), 'all', 'OVERWRITE', options);
   }
   async overwritePartitions(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    const names = this.schema.partitionKeys;
-    check(names.length, 'Expected a partitioned table');
-    const fields = select(this.schema.fields, names);
-    const replace = new Set(rows.map(row => encodeRow(fields, normalizeRow(this.schema.fields, row)).toString('base64')));
-    const remove = (await this.#files()).files.filter(e => replace.has(Buffer.from(e._PARTITION).toString('base64')));
-    return this.#write(rows.map(row => ({ row, kind: 0 })), remove, 'OVERWRITE', options);
+    check(this.schema.partitionKeys.length, 'Expected a partitioned table');
+    return this.#write(rows.map(row => ({ row, kind: 0 })), 'partitions', 'OVERWRITE', options);
   }
   async delete(where: Predicate<R>, options: WriteOptions = {}): Promise<Table<R>> {
     check(where && (typeof where === 'function' || Object.keys(where).length), 'Use overwrite([]) to clear a table');
