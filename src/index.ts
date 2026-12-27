@@ -10,3 +10,4 @@ export type { WriteOptions } from './write.js';
 export type { Change } from './changes.js';
 export type { SchemaChange } from './evolution.js';
 export { FileSystemCatalog } from './catalog.js';
+export { isPaimonError } from './error-catalog.js';
