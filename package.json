@@ -8,6 +8,8 @@
     "node": ">=22.15.0"
   },
   "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
@@ -20,7 +22,8 @@
     "./s3": {
       "types": "./dist/s3.d.ts",
       "default": "./dist/s3.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",

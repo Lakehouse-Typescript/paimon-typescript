@@ -2,7 +2,7 @@
 
 Read and write Apache Paimon tables in TypeScript and JavaScript with Parquet and Avro data files. On Node.js 22.15 or later, the library works directly with [Apache Paimon](https://paimon.apache.org/) schemas, snapshots, and Avro manifests.
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Guide](docs/guide.md) · [CLI](#command-line) · [Compatibility](docs/compatibility.md)
+[Quick start](#quick-start) · [Workflows](#workflows) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Guide](docs/guide.md) · [CLI](#command-line) · [Compatibility](docs/compatibility.md)
 
 Use append tables for event histories and primary-key tables for the latest version of each record. Keep tables on disk or in S3, and use the in-memory store for tests.
 
@@ -58,7 +58,7 @@ For a local installation in another project, run `npm pack` here. In the other p
 - **Write** batches with `append`, `upsert`, `update`, `delete`, `overwrite`, and `overwritePartitions`.
 - **Track changes** with snapshot IDs, timestamps, tags, bounded change feeds, and polling.
 - **Maintain** tables with schema evolution, data compaction, and automatic manifest consolidation.
-- **Organize** local warehouses with `FileSystemCatalog`, or connect an S3 client through `paimon-typescript/s3`.
+- **Organize** local warehouses with `FileSystemCatalog`, or add `@aws-sdk/client-s3` and pass a configured client to [the S3 adapter](docs/guide.md). Local and in-memory tables work with the core package alone.
 
 See the [usage guide](docs/guide.md) for examples, value types, storage contracts, and concurrency. The [compatibility guide](docs/compatibility.md) describes the supported Paimon layouts and reference tests.
 
