@@ -80,6 +80,12 @@ node dist/cli.js read test/fixtures/keyed --columns id,label --snapshot 1
 node dist/cli.js changes test/fixtures/keyed --after 1
 ```
 
+## Handle errors
+
+Import `PaimonError` and `isPaimonError` from
+`paimon-typescript/errors`. Use `isPaimonError(error, 'CONFLICT')` to narrow a caught value and its
+`code` in TypeScript. The guard checks the error class and the exact code.
+
 ## Development
 
 ```sh
