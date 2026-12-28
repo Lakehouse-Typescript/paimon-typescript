@@ -28,6 +28,7 @@
   "files": [
     "dist",
     "docs",
+    "FEATURES.md",
     "NOTICE"
   ],
   "bin": {
