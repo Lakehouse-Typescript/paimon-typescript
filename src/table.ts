@@ -1,17 +1,29 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { diff, type Change } from './changes.js';
-import { check } from './errors.js';
+import { check, observeRejectedInputs, requireSynchronous } from './errors.js';
 import { changeSchema, type SchemaChange } from './evolution.js';
 import { applyEntry, deltaEntries, identity, inventory, type DataFile, type Entry, type Inventory } from './manifest.js';
 import { freeze, ids, json, resolveSnapshot, schemaAt, snapshotAt, type OpenOptions, type Snapshot } from './metadata.js';
 import { merged, planFiles, query, scan, type Predicate, type ReadOptions } from './read.js';
 import { replayAppends } from './replay.js';
-import { newSchema, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
+import { newSchema, select, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
-import { normalizeRow } from './values.js';
+import { copyValue, isColumnRecord, normalizeRow } from './values.js';
 import { assertCurrent, commit, groupKey, type Mutation, type Removal, type WriteOptions } from './write.js';
 
 type Name<R extends Row> = keyof R & string;
+
+function capturePatch(schema: TableSchema, patch: unknown) {
+  try {
+    check(isColumnRecord(patch) && Object.keys(patch).length, 'Expected a nonempty update patch');
+    check(!schema.primaryKeys.some(k => Object.hasOwn(patch, k)), 'Use delete and upsert to change a primary key');
+    return normalizeRow(select(schema.fields, Object.keys(patch)), patch);
+  } catch (error) {
+    observeRejectedInputs(patch);
+    throw error;
+  }
+}
+
 export interface WatchOptions {
   after?: number;
   intervalMs?: number;
@@ -96,25 +108,47 @@ export class Table<R extends Row = Row> {
   }
 
   async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: WriteOptions) {
-    options.signal?.throwIfAborted();
-    // Capture caller-owned rows, including nested values, before the first await.
-    for (const mutation of mutations) mutation.row = normalizeRow(this.schema.fields, mutation.row);
+    try {
+      options.signal?.throwIfAborted();
+      // Capture caller-owned rows, including nested values, before the first await.
+      for (const mutation of mutations) mutation.row = normalizeRow(this.schema.fields, mutation.row);
+    } catch (error) {
+      observeRejectedInputs(mutations);
+      throw error;
+    }
     const snap = await commit(this.#io, this.schema, this.snapshot, await this.#files(), mutations, remove, kind, options);
     return new Table<R>(this.#io, this.schema, snap);
   }
+  async #insert(rows: readonly Input<R>[], mode: 'append' | 'upsert' | 'all' | 'partitions', options: WriteOptions) {
+    const mutations: Mutation[] = [];
+    try {
+      if (mode === 'upsert') check(this.schema.primaryKeys.length, 'Upsert requires a primary key');
+      if (mode === 'partitions') check(this.schema.partitionKeys.length, 'Expected a partitioned table');
+      check(Array.isArray(rows), 'Expected an array of rows');
+      const count = rows.length;
+      for (let i = 0; i < count; i++) {
+        check(Object.hasOwn(rows, i), 'Missing row at index ' + i);
+        mutations.push({ row: rows[i]!, kind: 0 });
+      }
+    } catch (error) {
+      observeRejectedInputs([mutations, rows]);
+      throw error;
+    }
+    return mode === 'append' || mode === 'upsert'
+      ? this.#write(mutations, [], 'APPEND', options)
+      : this.#write(mutations, mode, 'OVERWRITE', options);
+  }
   append(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    return this.#write(rows.map(row => ({ row, kind: 0 })), [], 'APPEND', options);
+    return this.#insert(rows, 'append', options);
   }
-  async upsert(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    check(this.schema.primaryKeys.length, 'Upsert requires a primary key');
-    return this.append(rows, options);
+  upsert(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
+    return this.#insert(rows, 'upsert', options);
   }
-  async overwrite(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    return this.#write(rows.map(row => ({ row, kind: 0 })), 'all', 'OVERWRITE', options);
+  overwrite(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
+    return this.#insert(rows, 'all', options);
   }
-  async overwritePartitions(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
-    check(this.schema.partitionKeys.length, 'Expected a partitioned table');
-    return this.#write(rows.map(row => ({ row, kind: 0 })), 'partitions', 'OVERWRITE', options);
+  overwritePartitions(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
+    return this.#insert(rows, 'partitions', options);
   }
   async delete(where: Predicate<R>, options: WriteOptions = {}): Promise<Table<R>> {
     check(where && (typeof where === 'function' || Object.keys(where).length), 'Use overwrite([]) to clear a table');
@@ -123,28 +157,44 @@ export class Table<R extends Row = Row> {
 
   async update(where: Predicate<R>, patch: Partial<R> | ((row: Readonly<R>) => Partial<R>),
     options: WriteOptions = {}): Promise<Table<R>> {
-    check(where !== undefined, 'Provide a filter or {} to update all rows');
-    check(patch && (typeof patch === 'object' || typeof patch === 'function'), 'Expected an update patch');
-    return this.#modify(where, patch, options);
+    try {
+      requireSynchronous(patch, 'An update patch');
+      check(where !== undefined, 'Provide a filter or {} to update all rows');
+      check(patch && (typeof patch === 'object' || typeof patch === 'function'), 'Expected an update patch');
+      return await this.#modify(where, patch, options);
+    } catch (error) {
+      observeRejectedInputs([where, patch]);
+      throw error;
+    }
   }
 
   async #modify(where: Predicate<R>, patch: Partial<R> | ((row: Readonly<R>) => Partial<R>) | undefined,
     options: WriteOptions) {
+    options.signal?.throwIfAborted();
     const q = query(this.schema, { where });
+    const fixed = patch && typeof patch !== 'function' ? capturePatch(this.schema, patch) : undefined;
+    // Callbacks can retain or edit nested values. Keep the row used for
+    // tombstones, unchanged columns and surviving records private.
+    const matches = (row: Row) => {
+      options.signal?.throwIfAborted();
+      const match = q.test(typeof where === 'function' ? copyValue(row) as Row : row);
+      options.signal?.throwIfAborted();
+      return match;
+    };
+    const update = (row: Row) => {
+      if (typeof patch !== 'function') return { ...row, ...fixed };
+      const partial = patch(copyValue(row) as R);
+      requireSynchronous(partial, 'An update callback');
+      options.signal?.throwIfAborted();
+      return { ...row, ...capturePatch(this.schema, partial) };
+    };
     const plans = await planFiles(this.#io, this.schema, (await this.#files()).files, q.possible);
     const remove: Entry[] = [];
     const changes: Mutation[] = [];
     const keyed = this.schema.primaryKeys.length > 0;
-    const update = (row: Row) => {
-      const partial = typeof patch === 'function' ? patch(row as R) : patch;
-      check(partial && typeof partial === 'object' && !Array.isArray(partial) && Object.keys(partial).length,
-        'Expected a nonempty update patch');
-      check(!this.schema.primaryKeys.some(k => Object.hasOwn(partial, k)), 'Use delete and upsert to change a primary key');
-      return { ...row, ...partial };
-    };
     if (keyed) {
       for await (const { row, kind } of merged(this.#io, this.schema, plans, q.fields, options.signal)) {
-        if (kind % 2 || !q.test(row)) continue;
+        if (kind % 2 || !matches(row)) continue;
         changes.push(patch ? { row: update(row), kind: 2 } : { row, kind: 3 });
       }
     } else {
@@ -152,7 +202,7 @@ export class Table<R extends Row = Row> {
         const survivors: Mutation[] = [];
         let changed = false;
         for await (const rec of merged(this.#io, this.schema, [p], q.fields, options.signal)) {
-          if (!q.test(rec.row)) survivors.push(rec);
+          if (!matches(rec.row)) survivors.push(rec);
           else {
             changed = true;
             if (patch) survivors.push({ row: update(rec.row), kind: 0 });

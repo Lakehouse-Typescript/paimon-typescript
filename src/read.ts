@@ -1,12 +1,12 @@
 import { streamParquet, type RangeFile } from 'parquet-typescript';
 import { avroRows } from './avro.js';
 import { bucketFor, decodeRow, encodeRow } from './binary.js';
-import { check, supported, valid } from './errors.js';
+import { check, requireSynchronous, supported, valid } from './errors.js';
 import { describe, type DataFile, type Entry } from './manifest.js';
 import { schemaAt } from './metadata.js';
 import { bucketFields, keys, optionFields, select, type DataField, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
-import { compare, convertValue, evolve, normalize, project } from './values.js';
+import { compare, convertValue, copyValue, evolve, isColumnRecord, normalize, project } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
 
 export type Predicate<R extends Row> = Partial<R> | ((row: R) => boolean);
@@ -86,8 +86,8 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
   const { columns, limit, where } = options;
   check(limit === undefined || (Number.isSafeInteger(limit) && limit >= 0), 'Expected a nonnegative limit');
   if (columns) select(schema.fields, columns);
-  check(where === undefined || typeof where === 'function' ||
-    (where !== null && typeof where === 'object' && !Array.isArray(where)), 'Expected a filter object or function');
+  check(where === undefined || typeof where === 'function' || isColumnRecord(where),
+    'Expected a plain filter object or function');
   const equals = equality(schema.fields, typeof where === 'function' ? undefined : where);
   const buckets = new Map<TableSchema, number | null>();
   const needed = columns && typeof where !== 'function' ? new Set([
@@ -99,6 +99,7 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
     test: (row: Row) => {
       if (typeof where === 'function') {
         const result = where(row as R);
+        requireSynchronous(result, 'A predicate');
         check(typeof result === 'boolean', 'A predicate must return a boolean');
         return result;
       }
@@ -205,12 +206,14 @@ export async function* scan<R extends Row, K extends keyof R & string>(
   io: Storage, schema: TableSchema, entries: Entry[], options: ReadOptions<R, K>,
 ): AsyncGenerator<Pick<R, K>> {
   const q = query(schema, options);
+  const callback = typeof options.where === 'function';
   if (options.limit === 0) return;
   const plans = await planFiles(io, schema, entries, q.possible);
   let count = 0;
   for await (const { row, kind } of merged(io, schema, plans, q.fields, options.signal)) {
     options.signal?.throwIfAborted();
-    if (kind % 2 || !q.test(row)) continue;
+    if (kind % 2 || !q.test(callback ? copyValue(row) as Row : row)) continue;
+    options.signal?.throwIfAborted();
     yield (options.columns ? project(row, options.columns) : row) as Pick<R, K>;
     if (++count === options.limit) return;
   }

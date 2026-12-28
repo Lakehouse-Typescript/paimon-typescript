@@ -69,7 +69,9 @@ for await (const row of current.scan({ where: { day: 20000 } })) {
 
 An equality object combines its fields with AND. It uses partition values and available file statistics for pruning. On fixed buckets with the default hash, supply every `bucketKey` field to select one bucket per matching partition. The default bucket key consists of the primary key fields outside the partition key. For example, on a table partitioned by `region` with primary key `['region', 'id']`, `where: { id: 7 }` selects one bucket in each region. Add `region: 'eu'` to search a single region.
 
-A synchronous callback receives the full logical row. Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
+Use synchronous callbacks for filters and updates. A filter receives a copy of the full logical row and returns `true` or `false`. An update callback returns an object with the columns to change. Each matching result keeps its original values until you explicitly update them.
+
+Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
 
 ## Change data
 
@@ -85,7 +87,11 @@ const compacted = await remaining.compact({ maxRowsPerFile: 50000 });
 
 Append tables keep duplicate rows. Updates and deletes rewrite the affected files. On primary-key tables, use `upsert` for whole-row replacements and `update` for patches to non-key fields. A delete writes a tombstone for each matching key. For a key change, delete the previous key and upsert the new row.
 
-`append`, `upsert`, `overwrite`, and `overwritePartitions` capture the batch and its nested values when called. You can reuse the input array, rows, and byte buffers while the write is pending.
+Use plain objects with enumerable string keys for rows, nested rows, equality filters and update patches. Resolve asynchronous inputs first, for example with `await table.append(await Promise.all(pendingRows))`. The writer validates the entire batch before staging files. Pass `{}` explicitly to update every row. For a full reset, use `overwrite([])`.
+
+`append`, `upsert`, `overwrite`, and `overwritePartitions` capture the batch and its nested values when called. `update` captures an object patch at the same point. You can reuse the input array, rows, maps and byte buffers while the write is pending.
+
+An `update` or `delete` predicate receives its own copy of the row. An update callback receives a fresh copy of the original row and returns the columns to change. Each result is captured before the next callback, so a callback can reuse nested values across rows.
 
 `overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering. Write options include `properties` for string commit metadata, `maxRowsPerFile` for output splitting, and an abort `signal`.
 

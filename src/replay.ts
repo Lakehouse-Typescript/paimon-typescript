@@ -4,6 +4,7 @@ import type { Entry } from './manifest.js';
 import { merged, planFiles } from './read.js';
 import { keys, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
+import { copyValue } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
 
 interface Bucket {
@@ -17,17 +18,6 @@ interface Winner {
 
 // Keep recent buckets up to this many keys, or one large bucket as in a keyed scan.
 const retainedKeys = 16384;
-
-// Copy just the visible bytes. A short binary value can share a whole Parquet page.
-function copyValue(value: unknown): unknown {
-  if (value instanceof Uint8Array) return Uint8Array.from(value);
-  if (Array.isArray(value)) return value.map(copyValue);
-  if (value instanceof Map) return new Map(Array.from(value, ([k, v]) => [copyValue(k), copyValue(v)]));
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copyValue(v)]));
-  }
-  return value;
-}
 
 /** Reuse winning versions while a sequence of commits only adds files. */
 export function replayAppends<R extends Row>(

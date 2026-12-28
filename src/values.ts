@@ -1,6 +1,24 @@
 import { decodeAvroDecimal, encodeAvroDecimal } from 'avro-type';
-import { check, valid } from './errors.js';
+import { check, PaimonError, requireSynchronous, valid } from './errors.js';
 import { base, parameters, required, type DataField, type DataType, type Row } from './schema.js';
+
+// A Map would look like an empty filter or a row with every column omitted.
+export function isColumnRecord(value: unknown): value is Row {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) && Reflect.ownKeys(value).length === Object.keys(value).length;
+}
+
+// Copy just the visible bytes. A short binary value can share a whole Parquet page.
+export function copyValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) return Uint8Array.from(value);
+  if (Array.isArray(value)) return value.map(copyValue);
+  if (value instanceof Map) return new Map(Array.from(value, ([k, v]) => [copyValue(k), copyValue(v)]));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copyValue(v)]));
+  }
+  return value;
+}
 
 export function decimalOptions(type: DataType) {
   const [precision, scale] = parameters(type);
@@ -50,7 +68,10 @@ export function uniqueMap<T>(entries: Iterable<T>, keyOf: (entry: T) => unknown,
 }
 
 export function normalizeRow(fields: DataField[], row: Row, path = ''): Row {
-  check(row && typeof row === 'object' && !Array.isArray(row), 'Expected a row at ' + (path || 'root'));
+  if (!isColumnRecord(row)) {
+    requireSynchronous(row, 'Row at ' + (path || 'root'));
+    throw new PaimonError('INVALID_ARGUMENT', 'Expected a plain row at ' + (path || 'root'));
+  }
   for (const name of Object.keys(row)) {
     check(fields.some(f => f.name === name), 'Unknown column ' + path + name);
   }
@@ -65,6 +86,7 @@ export function normalize(type: DataType, v: unknown, name: string): unknown {
   }
   const t = base(type);
   const error = 'Expected ' + t + ' for ' + name;
+  if (v instanceof Promise) requireSynchronous(v, name);
   if (typeof type !== 'string') {
     if (type.fields) return normalizeRow(type.fields, v as Row, name + '.');
     if (type.element) {
