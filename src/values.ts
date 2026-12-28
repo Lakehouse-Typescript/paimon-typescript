@@ -7,6 +7,48 @@ export function decimalOptions(type: DataType) {
   return { precision: precision!, scale: scale! };
 }
 
+// Rows follow schema order, while nested maps can present the same entries in any order.
+function keyContent(value: unknown): unknown {
+  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
+  if (value instanceof Map) {
+    const entries = Array.from(value, ([k, v]) => {
+      const key = keyContent(k);
+      return { order: JSON.stringify(key), key, value: keyContent(v) };
+    });
+    entries.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
+    return entries.map(entry => [entry.key, entry.value]);
+  }
+  if (value && typeof value === 'object') return Object.values(value).map(keyContent);
+  if (typeof value === 'bigint' || typeof value === 'number' && !Number.isFinite(value)) return String(value);
+  return Object.is(value, -0) ? '-0' : value;
+}
+
+export function valueId(value: unknown): string {
+  return JSON.stringify(keyContent(value));
+}
+
+export function uniqueMap<T>(entries: Iterable<T>, keyOf: (entry: T) => unknown, valueOf: (entry: T) => unknown,
+  name: string, code: 'INVALID_ARGUMENT' | 'CORRUPT_DATA') {
+  const result = new Map<unknown, unknown>();
+  let objects: Set<string> | undefined;
+  const duplicate = 'Duplicate map key after conversion for ' + name;
+  for (const entry of entries) {
+    const key = keyOf(entry);
+    check(key != null, 'Map keys must have a value for ' + name, code);
+    // Map.set() overwrites equivalent scalars and compares objects by reference.
+    if (typeof key === 'object') {
+      const id = valueId(key);
+      objects ??= new Set();
+      check(!objects.has(id), duplicate, code);
+      objects.add(id);
+    } else {
+      check(!result.has(key), duplicate, code);
+    }
+    result.set(key, valueOf(entry));
+  }
+  return result;
+}
+
 export function normalizeRow(fields: DataField[], row: Row, path = ''): Row {
   check(row && typeof row === 'object' && !Array.isArray(row), 'Expected a row at ' + (path || 'root'));
   for (const name of Object.keys(row)) {
@@ -30,12 +72,8 @@ export function normalize(type: DataType, v: unknown, name: string): unknown {
       return Array.from(v, x => normalize(type.element!, x, name + '[]'));
     }
     check(v instanceof Map, error);
-    const result = new Map();
-    for (const [k, val] of v) {
-      check(k != null, 'Map keys must have a value');
-      result.set(normalize(type.key!, k, name + '.key'), normalize(type.value!, val, name + '.value'));
-    }
-    return result;
+    return uniqueMap(v, ([k]) => normalize(type.key!, k, name + '.key'),
+      ([, val]) => normalize(type.value!, val, name + '.value'), name, 'INVALID_ARGUMENT');
   }
   if (t === 'BOOLEAN') check(typeof v === 'boolean', error);
   else if (t === 'STRING' || t.includes('CHAR')) {
@@ -103,24 +141,26 @@ export function project(row: Row, names: readonly string[]): Row {
   return Object.fromEntries(names.map(name => [name, row[name]]));
 }
 
-export function convertValue(from: DataType, to: DataType, v: unknown): unknown {
+export function convertValue(from: DataType, to: DataType, v: unknown, name = 'evolved column'): unknown {
   if (v == null) return null;
   if (typeof from === 'object' && typeof to === 'object') {
-    if (from.fields && to.fields) return evolve(from.fields, to.fields, v as Row);
-    if (from.element && to.element) return (v as unknown[]).map(x => convertValue(from.element!, to.element!, x));
-    if (from.key && to.key) return new Map(Array.from(v as Map<unknown, unknown>, ([k, val]) =>
-      [convertValue(from.key!, to.key!, k), convertValue(from.value!, to.value!, val)]));
+    if (from.fields && to.fields) return evolve(from.fields, to.fields, v as Row, name + '.');
+    if (from.element && to.element) return (v as unknown[]).map(x => convertValue(from.element!, to.element!, x, name + '[]'));
+    if (from.key && to.key) return uniqueMap(v as Map<unknown, unknown>,
+      ([k]) => convertValue(from.key!, to.key!, k, name + '.key'),
+      ([, val]) => convertValue(from.value!, to.value!, val, name + '.value'), name, 'CORRUPT_DATA');
   }
   if (base(from) === base(to)) return v;
   if (base(to) === 'BIGINT' && typeof v === 'number') return BigInt(v);
-  if (base(to) === 'DOUBLE' || base(to) === 'FLOAT') return Number(v);
-  return normalize(to, v, 'evolved column');
+  if (base(to) === 'DOUBLE') return Number(v);
+  if (base(to) === 'FLOAT') return Math.fround(Number(v));
+  return normalize(to, v, name);
 }
 
-export function evolve(source: DataField[], target: DataField[], row: Row): Row {
+export function evolve(source: DataField[], target: DataField[], row: Row, path = ''): Row {
   return Object.fromEntries(target.map(f => {
     const old = source.find(o => o.id === f.id);
-    const value = old ? convertValue(old.type, f.type, row[old.name]) : null;
+    const value = old ? convertValue(old.type, f.type, row[old.name], path + f.name) : null;
     valid(value != null || !required(f.type), 'Missing required column ' + f.name);
     return [f.name, value];
   }));

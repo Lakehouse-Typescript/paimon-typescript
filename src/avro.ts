@@ -3,7 +3,7 @@ import { decodeAvroDecimal, encodeAvroDecimal, streamAvro, writeAvro,
 import type { RangeFile } from 'parquet-typescript';
 import { supported } from './errors.js';
 import { base, parameters, required, type DataField, type DataType, type Row } from './schema.js';
-import { decimalOptions } from './values.js';
+import { decimalOptions, uniqueMap } from './values.js';
 
 const stringKey = (type: DataType) => /^(STRING|VARCHAR|CHAR)/.test(base(type));
 
@@ -46,19 +46,19 @@ function avroValue(type: DataType, name: string): AvroNode | string {
   return 'int';
 }
 
-function convert(type: DataType, v: unknown, writing: boolean): unknown {
+function convert(type: DataType, v: unknown, writing: boolean, name: string): unknown {
   if (v == null) return null;
   if (typeof type !== 'string') {
-    if (type.fields) return convertRow(type.fields, v as Row, writing);
-    if (type.element) return (v as unknown[]).map(x => convert(type.element!, x, writing));
-    const value = (x: unknown) => convert(type.value!, x, writing);
+    if (type.fields) return convertRow(type.fields, v as Row, writing, name + '.');
+    if (type.element) return (v as unknown[]).map(x => convert(type.element!, x, writing, name + '[]'));
+    const value = (x: unknown) => convert(type.value!, x, writing, name + '.value');
     if (stringKey(type.key!)) {
       if (writing) return Object.fromEntries(Array.from(v as Map<string, unknown>, ([k, x]) => [k, value(x)]));
       return new Map(Object.entries(v).map(([k, x]) => [k, value(x)]));
     }
-    const key = (x: unknown) => convert(type.key!, x, writing);
+    const key = (x: unknown) => convert(type.key!, x, writing, name + '.key');
     if (writing) return Array.from(v as Map<unknown, unknown>, ([k, x]) => ({ key: key(k), value: value(x) }));
-    return new Map((v as Row[]).map(r => [key(r.key), value(r.value)]));
+    return uniqueMap(v as Row[], r => key(r.key), r => value(r.value), name, 'CORRUPT_DATA');
   }
   const t = base(type);
   if (t.startsWith('DECIMAL')) return writing ? encodeAvroDecimal(v as string, decimalOptions(type))
@@ -70,8 +70,8 @@ function convert(type: DataType, v: unknown, writing: boolean): unknown {
   return v;
 }
 
-function convertRow(fields: DataField[], row: Row, writing: boolean): Row {
-  return Object.fromEntries(fields.map(f => [f.name, convert(f.type, row[f.name], writing)]));
+function convertRow(fields: DataField[], row: Row, writing: boolean, path = ''): Row {
+  return Object.fromEntries(fields.map(f => [f.name, convert(f.type, row[f.name], writing, path + f.name)]));
 }
 
 export function avroData(fields: DataField[], rows: Row[]) {

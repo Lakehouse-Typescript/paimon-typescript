@@ -46,6 +46,11 @@ Column builders create required columns. Wrap a column with `s.nullable(column)`
 | `s.array(element)` | Array of element values |
 | `s.map(key, value)` | Map with defined keys |
 
+Use distinct map keys after conversion to the declared type. For example,
+`'1.0'` and `'1.00'` both represent `'1.00'` in `s.decimal(6, 2)`. Binary and
+nested keys compare by content. If keys collide, the write reports
+`INVALID_ARGUMENT` with the field path before staging files.
+
 Use `timestamp` for wall-clock values on a timezone-free epoch timeline and `timestampLtz` for instants. Avro supports timestamps through microsecond precision. Use Parquet for nanosecond values.
 
 ## Plan and scan
@@ -99,7 +104,7 @@ for await (const change of compacted.changes(first.snapshotId)) {
 
 Use `history()`, `schemas()`, and `tags()` to list metadata. Tags store the snapshot and its manifest references. Remove a tag with `dropTag(name)`.
 
-`changes(after)` starts just after the supplied ID and runs through the handle's snapshot. Use 0 to replay from the beginning. Keep the snapshots and files in the requested range available. Each change describes the net logical result of a commit. Append tables preserve duplicate counts when comparing added and retired files.
+`changes(after)` starts just after the supplied ID and runs through the handle's snapshot. Use 0 to replay from the beginning. Keep the snapshots and files in the requested range available. Each change describes the net logical result of a commit. Append tables preserve duplicate counts when comparing added and retired files. Maps compare by key and value regardless of insertion order. Arrays compare in element order.
 
 On primary-key tables, replay merges new files into the latest rows for each affected bucket. It keeps up to 16,384 keys across recent buckets, or one larger bucket. When replay resumes partway through history, it loads each bucket's starting state on first use. Compaction preserves the logical rows and refreshes the file inventory for subsequent changes.
 

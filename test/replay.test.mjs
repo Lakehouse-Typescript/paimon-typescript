@@ -14,6 +14,44 @@ function countReads(io) {
 }
 
 for (const fileFormat of ['parquet', 'avro']) {
+  test(fileFormat + ' append changes ignore map order and preserve duplicate counts and array order', async () => {
+    const table = await createTable(new MemoryStorage(), {
+      attrs: s.map(s.string(), s.array(s.map(s.int(), s.bigint()))),
+    }, { fileFormat });
+    const a = new Map([[1, 10n], [2, 20n]]);
+    const b = new Map([[3, 30n]]);
+    const row = { attrs: new Map([['x', [a, b]], ['y', []]]) };
+    const reordered = { attrs: new Map([['y', []], ['x', [new Map([...a].reverse()), b]]]) };
+    const changed = { attrs: new Map([['x', [b, a]], ['y', []]]) };
+    const first = await table.append([row, row]);
+    const same = await first.overwrite([reordered, row]);
+    assert.deepEqual(await Array.fromAsync(same.changes(first.snapshotId)), []);
+    const next = await same.overwrite([reordered, changed]);
+    assert.deepEqual(await Array.fromAsync(next.changes(first.snapshotId)), [
+      { kind: 'insert', snapshotId: next.snapshotId, before: null, after: changed },
+      { kind: 'delete', snapshotId: next.snapshotId, before: row, after: null },
+    ]);
+  });
+
+  test(fileFormat + ' changes compare binary map keys by content and keep each value with its key', async () => {
+    const attrs = (a, b) => new Map([[Uint8Array.of(0), a], [Uint8Array.of(0, 0), b]]);
+    for (const options of [{}, { primaryKey: 'id' }]) {
+      const table = await createTable(new MemoryStorage(), {
+        id: s.int(), attrs: s.map(s.bytes(), s.nullable(s.bigint())),
+      }, { fileFormat, ...options });
+      const row = { id: 1, attrs: attrs(3n, null) };
+      const next = { id: 1, attrs: attrs(null, 3n) };
+      const original = await table.append([row]);
+      const same = await original.overwrite([{ id: 1, attrs: new Map([...attrs(3n, null)].reverse()) }]);
+      const changed = await same.overwrite([next]);
+      const expected = options.primaryKey ? [{ kind: 'update', snapshotId: 3, before: row, after: next }] : [
+        { kind: 'insert', snapshotId: 3, before: null, after: next },
+        { kind: 'delete', snapshotId: 3, before: row, after: null },
+      ];
+      assert.deepEqual(await Array.fromAsync(changed.changes(original.snapshotId)), expected);
+    }
+  });
+
   test(fileFormat + ' keyed replay reads each file once across repeated updates', async () => {
     const io = new MemoryStorage();
     let table = await createTable(io, { id: s.int(), revision: s.int() }, { primaryKey: 'id', fileFormat });
