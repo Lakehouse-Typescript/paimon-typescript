@@ -1,14 +1,16 @@
-# Paimon TypeScript — Apache Paimon tables in Node.js
+# Paimon TypeScript — Read and write Apache Paimon tables
 
-Read and write Apache Paimon tables in TypeScript and JavaScript with Parquet and Avro data files. On Node.js 22.15 or later, the library works directly with [Apache Paimon](https://paimon.apache.org/) schemas, snapshots, and Avro manifests.
+Store events in append tables or keep the latest version of each record with primary keys. Read snapshots, update rows and follow changes in Parquet and Avro tables from Node.js.
 
-[Quick start](#quick-start) · [Workflows](#workflows) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Guide](docs/guide.md) · [CLI](#command-line) · [Compatibility](docs/compatibility.md)
-
-Use append tables for event histories and primary-key tables for the latest version of each record. Keep tables on disk or in S3, and use the in-memory store for tests.
+Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
-Build the package in this checkout with `npm ci` and `npm run build`. Save the following example as `example.mjs` in the repository root and run `node example.mjs`.
+```sh
+npm install paimon-typescript
+```
+
+Save this as `example.mjs` and run `node example.mjs`. The first handle still sees the placed order after the second handle updates it to shipped.
 
 ```js
 import { createTable, MemoryStorage, s } from 'paimon-typescript';
@@ -42,73 +44,12 @@ console.log(await shipped.read({ where: { region: 'eu' }, columns: ['id', 'statu
 // [{ id: 7, status: 'shipped' }]
 ```
 
-The first read uses the `placed` handle and sees revision 1 even after the
-update. Use `get` with both primary key fields to look up one order on
-`shipped`. For all orders in a region, `read` can filter on the partition
-key and return just `id` and `status`. Pass the handle returned by each write to the next
-step when you want the latest snapshot.
-
-To persist these orders, replace `new MemoryStorage()` with a directory such as `'./warehouse/sales.db/orders'`. Use `await openTable(path)` to reopen it.
-
-For a local installation in another project, run `npm pack` here. In the other project, run `npm install /path/to/paimon-typescript-0.1.0.tgz` using the path of the generated package.
-
 ## Workflows
 
-- **Read** with projections, equality filters, callbacks, and limits. Inspect candidate files with `plan()` and iterate rows with `scan()`.
-- **Write** batches with `append`, `upsert`, `update`, `delete`, `overwrite`, and `overwritePartitions`.
-- **Track changes** with snapshot IDs, timestamps, tags, bounded change feeds, and polling.
-- **Maintain** tables with schema evolution, data compaction, and automatic manifest consolidation.
-- **Organize** local warehouses with `FileSystemCatalog`, or add `@aws-sdk/client-s3` and pass a configured client to [the S3 adapter](docs/guide.md). Local and in-memory tables work with the core package alone.
-
-See the [usage guide](docs/guide.md) for examples, value types, storage contracts, and concurrency. The [compatibility guide](docs/compatibility.md) describes the supported Paimon layouts and reference tests.
+Each write returns a new snapshot. Use `get` with the full primary key for one order or `scan` for a stream of rows. Pass a directory to `createTable` to keep data on disk. The [table guide](docs/guide.md) covers local and S3 storage.
 
 ## Command line
 
-Use `paimon` after installation. The aliases `paimon-ts` and `paimon-typescript` run the same commands.
+With an existing table, run `npx paimon inspect ./my-table` or `npx paimon read ./my-table --limit 10`.
 
-```sh
-paimon inspect ./my-table
-paimon read ./my-table --limit 10
-```
-
-From this checkout, run the compiled CLI against the sample table.
-
-```sh
-node dist/cli.js inspect test/fixtures/keyed
-node dist/cli.js history test/fixtures/keyed
-node dist/cli.js read test/fixtures/keyed --columns id,label --snapshot 1
-node dist/cli.js changes test/fixtures/keyed --after 1
-```
-
-## Handle errors
-
-Import `PaimonError` and `isPaimonError` from `paimon-typescript` or
-`paimon-typescript/errors`. Use `isPaimonError(error, 'CONFLICT')` to narrow a
-caught value and its `code` in TypeScript. The guard checks the error class
-and the exact code.
-
-## Development
-
-```sh
-npm ci
-npm test
-npm run lint
-npm run test:java
-```
-
-The local suite includes reference fixtures, type inference, crash and conflict handling, snapshot replay, and S3 protocol tests. The Java suite runs separately with a JDK and caches its reference libraries locally.
-
-### Check snapshot publication
-
-Race two local writers against the same snapshot. The fixtures verify that
-one complete snapshot becomes visible and that readers keep the previous
-version if publication fails.
-
-```sh
-npm run build
-node --test test/storage.test.mjs
-```
-
-## License
-
-[Apache-2.0](LICENSE)
+[CLI examples](docs/cli.md) · [Format compatibility](docs/compatibility.md)
