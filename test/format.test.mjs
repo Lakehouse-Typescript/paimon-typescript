@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createTable, MemoryStorage, openTable, s } from 'paimon-typescript';
 import { bucketFor, decodeRow, encodeRow } from '../dist/binary.js';
 import { fieldsOf } from '../dist/schema.js';
+import { compare } from '../dist/values.js';
 
 test('Java 2.1.1 reference fixtures cover partitions, updates and tombstones', async () => {
   const keyed = await openTable('test/fixtures/keyed');
@@ -52,6 +53,17 @@ for (const fileFormat of ['parquet', 'avro']) test(fileFormat + ' nested rows, m
   assert.deepEqual(await table.read(), [row]);
   assert.deepEqual(await table.read({ where: { d: row.d }, columns: ['a', 'm'] }), [{ a: row.a, m: row.m }]);
   assert.deepEqual((await table.refresh()).schema, table.schema);
+});
+
+test('floating-point comparisons preserve Java ordering for values read from external files', () => {
+  const values = [null, -Infinity, -1, -0, 0, 1, Infinity, NaN];
+  for (const type of ['FLOAT', 'DOUBLE']) {
+    for (const [i, a] of values.entries()) {
+      for (const [j, b] of values.entries()) {
+        assert.equal(Math.sign(compare(type, a, b)), Math.sign(i - j));
+      }
+    }
+  }
 });
 
 test('floating-point keys distinguish signed zeros in filters, file statistics and deletes', async () => {
@@ -109,6 +121,32 @@ test('thin rows, binary keys, descending order and integer-keyed Avro maps', asy
   const t = await first.upsert([{ ...a, score: 8 }]);
   assert.deepEqual(await t.get({ k: Uint8Array.of(1, 2, 3) }), a);
   assert.equal(await t.count(), 2);
+});
+
+test('bucket planning follows each file schema through renaming, rescaling and widening', async () => {
+  const io = new MemoryStorage();
+  const base = await createTable(io, { id: s.int() }, { bucket: 8, bucketKey: 'id' });
+  const rows = Array.from({ length: 512 }, (_, i) => ({ id: i - 256 }));
+  const first = await base.append(rows);
+  // Model metadata published by an external writer. The field ID is stable across versions.
+  const schema = structuredClone(first.schema);
+  schema.id++;
+  schema.fields[0].name = 'customer';
+  schema.options['bucket-key'] = 'customer';
+  schema.options.bucket = '17';
+  await io.create('schema/schema-1', Buffer.from(JSON.stringify(schema)));
+  const second = await (await openTable(io)).append(rows.map(({ id }) => ({ customer: id })));
+  const where = { customer: -1 };
+  assert.deepEqual((await second.plan({ where })).map(f => f.totalBuckets), [8, 17]);
+  assert.deepEqual(await second.read({ where }), [where, where]);
+
+  schema.id++;
+  schema.fields[0].type = 'BIGINT NOT NULL';
+  await io.create('schema/schema-2', Buffer.from(JSON.stringify(schema)));
+  const latest = await (await openTable(io)).append([{ customer: -1n }]);
+  const widened = { customer: -1n };
+  assert.equal((await latest.plan({ where: widened })).length, 8 + 17 + 1);
+  assert.deepEqual(await latest.read({ where: widened }), [widened, widened, widened]);
 });
 
 test('float widening and nullable added-only projection read old rows by field ID', async () => {

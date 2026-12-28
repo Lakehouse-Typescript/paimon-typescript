@@ -79,6 +79,9 @@ export function compare(type: DataType, a: unknown, b: unknown): number {
   }
   if (a == null) return -1;
   if (b == null) return 1;
+  // Java writers can store NaN. Float.compare and Double.compare put it above +Infinity.
+  if (Number.isNaN(a)) return 1;
+  if (Number.isNaN(b)) return -1;
   if (a instanceof Uint8Array && b instanceof Uint8Array) return Buffer.compare(a, b);
   if (typeof a === 'string' && typeof b === 'string') {
     if (!base(type).startsWith('DECIMAL')) return Buffer.compare(Buffer.from(a), Buffer.from(b));

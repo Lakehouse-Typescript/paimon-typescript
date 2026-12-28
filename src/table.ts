@@ -5,6 +5,7 @@ import { changeSchema, type SchemaChange } from './evolution.js';
 import { applyEntry, deltaEntries, identity, inventory, type DataFile, type Entry, type Inventory } from './manifest.js';
 import { freeze, ids, json, resolveSnapshot, schemaAt, snapshotAt, type OpenOptions, type Snapshot } from './metadata.js';
 import { merged, planFiles, query, scan, type Predicate, type ReadOptions } from './read.js';
+import { replayAppends } from './replay.js';
 import { newSchema, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
 import { normalizeRow } from './values.js';
@@ -186,10 +187,12 @@ export class Table<R extends Row = Row> {
   /** Logical changes for (after, this.snapshotId], projected onto this handle's schema. */
   async *changes(after = 0, signal?: AbortSignal): AsyncGenerator<Change<R>> {
     check(Number.isSafeInteger(after) && after >= 0 && after <= this.snapshotId, 'Invalid starting snapshot');
+    signal?.throwIfAborted();
     if (after === this.snapshotId) return;
     const history = new Set(await ids(this.#io, 'snapshot'));
     const live = new Map<string, Entry>();
     const keyed = this.schema.primaryKeys.length > 0;
+    let replay: ReturnType<typeof replayAppends<R>> | undefined;
     if (after) {
       check(history.has(after), 'Missing snapshot ' + after + ' in change range', 'NOT_FOUND');
       if (keyed) {
@@ -210,16 +213,22 @@ export class Table<R extends Row = Row> {
         if (snap.commitKind !== 'COMPACT') {
           const before = await rows(delta.filter(e => e._KIND === 1));
           const afterRows = await rows(delta.filter(e => e._KIND === 0));
-          yield* diff(this.schema, before, afterRows, id);
+          yield* diff(this.schema, before, afterRows, id, signal);
         }
+      } else if (snap.commitKind === 'APPEND' && delta.every(e => e._KIND === 0)) {
+        replay ??= replayAppends<R>(this.#io, this.schema, live.values(), signal);
+        for (const entry of delta) applyEntry(live, entry);
+        yield* replay(delta, id);
       } else {
+        // File retirement can expose a previous version. Rebuild from the new inventory on demand.
+        replay = undefined;
         const group = (e: Entry) => groupKey(e._PARTITION, e._BUCKET);
         const touched = new Set(delta.map(group));
         const affected = () => [...live.values()].filter(e => touched.has(group(e)));
         const before = affected();
         for (const entry of delta) applyEntry(live, entry);
         if (snap.commitKind !== 'COMPACT') {
-          yield* diff(this.schema, await rows(before), await rows(affected()), id);
+          yield* diff(this.schema, await rows(before), await rows(affected()), id, signal);
         }
       }
     }

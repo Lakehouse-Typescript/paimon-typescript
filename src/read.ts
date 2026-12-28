@@ -1,10 +1,10 @@
 import { streamParquet, type RangeFile } from 'parquet-typescript';
 import { avroRows } from './avro.js';
-import { decodeRow, encodeRow } from './binary.js';
+import { bucketFor, decodeRow, encodeRow } from './binary.js';
 import { check, supported, valid } from './errors.js';
 import { describe, type DataFile, type Entry } from './manifest.js';
 import { schemaAt } from './metadata.js';
-import { keys, optionFields, select, type DataField, type Row, type TableSchema } from './schema.js';
+import { bucketFields, keys, optionFields, select, type DataField, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
 import { compare, convertValue, evolve, normalize, project } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
@@ -29,6 +29,19 @@ function equality(fields: DataField[], condition?: Row) {
     check(condition[f.name] !== undefined, 'Undefined filter value for ' + f.name);
     return { field: f, value: condition[f.name] === null ? null : normalize(f.type, condition[f.name], f.name) };
   });
+}
+
+function lookupBucket(source: TableSchema, equals: ReturnType<typeof equality>): number | null {
+  if ((source.options['bucket-function.type'] ?? 'default') !== 'default') return null;
+  const fields = bucketFields(source);
+  if (!fields.length) return null;
+  const row: Row = Object.create(null);
+  for (const field of fields) {
+    const condition = equals.find(e => e.field.id === field.id);
+    if (!condition || condition.field.type !== field.type) return null;
+    row[field.name] = condition.value;
+  }
+  return bucketFor(fields, row, Number(source.options.bucket));
 }
 
 function possible(schema: TableSchema, plan: Planned, equals: ReturnType<typeof equality>): boolean {
@@ -76,6 +89,7 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
   check(where === undefined || typeof where === 'function' ||
     (where !== null && typeof where === 'object' && !Array.isArray(where)), 'Expected a filter object or function');
   const equals = equality(schema.fields, typeof where === 'function' ? undefined : where);
+  const buckets = new Map<TableSchema, number | null>();
   const needed = columns && typeof where !== 'function' ? new Set([
     ...columns, ...equals.map(e => e.field.name), ...schema.primaryKeys,
     ...optionFields(schema, 'sequence.field').map(f => f.name),
@@ -90,7 +104,20 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
       }
       return equals.every(({ field, value }) => compare(field.type, row[field.name], value) === 0);
     },
-    possible: (p: Planned) => possible(schema, p, equals),
+    possible: (p: Planned) => {
+      if (!equals.length) return true;
+      // Each file carries its original bucket count. Fall back to statistics for mixed layouts.
+      const { file, source } = p;
+      if (file.totalBuckets > 1 && file.totalBuckets === Number(source.options.bucket) && file.bucket < file.totalBuckets) {
+        let bucket = buckets.get(source);
+        if (bucket === undefined) {
+          bucket = lookupBucket(source, equals);
+          buckets.set(source, bucket);
+        }
+        if (bucket !== null && bucket !== file.bucket) return false;
+      }
+      return possible(schema, p, equals);
+    },
   };
 }
 

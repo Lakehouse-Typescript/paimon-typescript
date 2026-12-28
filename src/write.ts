@@ -5,7 +5,7 @@ import { bucketFor, encodeRow, stats } from './binary.js';
 import { check, supported } from './errors.js';
 import { bucketPath, writeLists, type Entry, type Inventory } from './manifest.js';
 import { ids, json, snapshotAt, type Snapshot } from './metadata.js';
-import { keys, optionFields, parquetField, select, validateSchema, type DataField, type Row, type TableSchema } from './schema.js';
+import { bucketFields, keys, optionFields, parquetField, select, validateSchema, type DataField, type Row, type TableSchema } from './schema.js';
 import { component, createFile, type Storage } from './storage.js';
 import { compareRows } from './values.js';
 
@@ -44,8 +44,7 @@ interface Group {
 function groupRows(schema: TableSchema, previous: Inventory, mutations: Mutation[]) {
   const key = keys(schema);
   const partitions = select(schema.fields, schema.partitionKeys);
-  const explicit = optionFields(schema, 'bucket-key');
-  const bucketKeys = explicit.length ? explicit : key;
+  const bucketKeys = bucketFields(schema, key);
   const count = Number(schema.options.bucket ?? -1);
   const after = newer(schema);
   const groups = new Map<string, Group>();

@@ -62,7 +62,9 @@ for await (const row of current.scan({ where: { day: 20000 } })) {
 }
 ```
 
-An equality object combines its fields with AND. It uses partition values and available file statistics for pruning. A synchronous callback receives the full logical row. Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
+An equality object combines its fields with AND. It uses partition values and available file statistics for pruning. On fixed buckets with the default hash, supply every `bucketKey` field to select one bucket per matching partition. The default bucket key consists of the primary key fields outside the partition key. For example, on a table partitioned by `region` with primary key `['region', 'id']`, `where: { id: 7 }` selects one bucket in each region. Add `region: 'eu'` to search a single region.
+
+A synchronous callback receives the full logical row. Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
 
 ## Change data
 
@@ -97,7 +99,9 @@ for await (const change of compacted.changes(first.snapshotId)) {
 
 Use `history()`, `schemas()`, and `tags()` to list metadata. Tags store the snapshot and its manifest references. Remove a tag with `dropTag(name)`.
 
-`changes(after)` covers the open interval after the supplied ID through the handle's snapshot, inclusive of the end. Use 0 to replay from the beginning. Keep the snapshots and files in the requested range available. Append changes compare added and retired files, preserving duplicate counts. Keyed changes compare merged rows in affected buckets. They describe the net logical result of each commit. Compaction retains the same logical rows.
+`changes(after)` starts just after the supplied ID and runs through the handle's snapshot. Use 0 to replay from the beginning. Keep the snapshots and files in the requested range available. Each change describes the net logical result of a commit. Append tables preserve duplicate counts when comparing added and retired files.
+
+On primary-key tables, replay merges new files into the latest rows for each affected bucket. It keeps up to 16,384 keys across recent buckets, or one larger bucket. When replay resumes partway through history, it loads each bucket's starting state on first use. Compaction preserves the logical rows and refreshes the file inventory for subsequent changes.
 
 `watch({ after, intervalMs, signal })` polls for new snapshots and yields the same change records. It starts at the handle's current snapshot by default. Persist progress after consuming every change for a snapshot. An AbortController stops a poll or scan.
 

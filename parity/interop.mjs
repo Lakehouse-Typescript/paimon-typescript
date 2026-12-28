@@ -61,7 +61,34 @@ async function verify(version) {
       const java = (mode, path) => execFileSync(bin('java'), ['-Xmx512m', '-XX:ActiveProcessorCount=2',
         '-cp', cp, 'Interop', mode, path, kind, format, ...(thin ? ['thin'] : [])], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
         .split('\n').filter(x => x.startsWith('ROW ')).map(x => x.slice(4)).sort();
+      if (label === 'parquet-keyed' || label === 'avro-append') {
+        const path = join(root, label + '-buckets');
+        const composite = await createTable(path, {
+          id: s.int(), region: s.string(), label: s.nullable(s.string()), amount: s.bigint(),
+        }, { partitionBy: 'region', fileFormat: format, bucket: 17, bucketKey: ['amount', 'id'],
+          ...(keyed && { primaryKey: ['region', 'id', 'amount'] }) });
+        assert.deepEqual(java('append', path), strings([javaRow]));
+        assert.deepEqual(await (await composite.refresh()).read({ where: { id: 1, amount: 99n } }), [javaRow]);
+        console.log('Passed Java ' + version + ' ' + label + ' composite bucket lookup');
+      }
       if (!keyed) {
+        const floatsPath = join(root, format + '-floats');
+        const floats = await createTable(floatsPath, {
+          id: s.int(), code: s.nullable(s.string()), f: s.float(), d: s.double(),
+        }, { fileFormat: format, bucket: 17, bucketKey: ['d', 'code', 'f'] });
+        java('floats', floatsPath);
+        const written = await floats.refresh();
+        const ids = async where => (await written.read({ where, columns: ['id'] })).map(r => r.id).sort();
+        // Partial keys scan across buckets. Complete keys also exercise the Java hash.
+        assert.deepEqual(await ids({ f: 0 }), [0, 5, 6]);
+        assert.deepEqual(await ids({ d: 0 }), [1, 4, 6]);
+        assert.deepEqual(await ids({ code: 'a', f: 0, d: -0 }), [0]);
+        assert.deepEqual(await ids({ code: 'a', f: -0, d: 0 }), [1]);
+        assert.deepEqual(await ids({ code: '東京/abc', f: 123.456, d: 456.789 }), [2]);
+        assert.deepEqual(await ids({ code: null, f: 23.56, d: 42.75 }), [3]);
+        assert.deepEqual(await ids({ code: 'a', f: 0, d: 0 }), [6]);
+        console.log('Passed Java ' + version + ' ' + format + ' floating-point bucket lookups');
+
         const path = join(root, format + '-types');
         const types = await createTable(path, {
           id: s.int(), amount: s.decimal(12, 2), balance: s.decimal(30, 2), event_time: s.timestamp(6),
@@ -86,6 +113,10 @@ async function verify(version) {
       assert.deepEqual(java('create', fromJava), strings(expected));
       let t = await openTable(fromJava);
       assert.deepEqual(strings(await t.read()), strings(expected));
+      if (keyed) {
+        assert.deepEqual(await t.get({ region: 'eu', id: 1 }), revised);
+        assert.equal(await t.get({ region: 'eu', id: 2 }), undefined);
+      }
       assert.deepEqual(strings(await (await t.at(1)).read()), strings(rows));
       t = await t.append([javaRow]);
       const extended = keyed ? [javaRow, rows[2]] : [...expected, javaRow];

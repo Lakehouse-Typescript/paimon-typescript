@@ -19,7 +19,10 @@ function rowId(row: Row): string {
   });
 }
 
-export function* diff<R extends Row>(schema: TableSchema, previous: R[], current: R[], snapshotId: number): Generator<Change<R>> {
+export function* diff<R extends Row>(
+  schema: TableSchema, previous: R[], current: R[], snapshotId: number, signal?: AbortSignal,
+): Generator<Change<R>> {
+  signal?.throwIfAborted();
   const key = select(schema.fields, schema.primaryKeys);
   const id = key.length ? (row: R) => encodeRow(key, row).toString('base64') : rowId;
   const old = new Map<string, R[]>();
@@ -30,11 +33,15 @@ export function* diff<R extends Row>(schema: TableSchema, previous: R[], current
     old.set(k, group);
   }
   for (const row of current) {
+    signal?.throwIfAborted();
     const before = old.get(id(row))?.pop();
     if (!before) yield { snapshotId, kind: 'insert', before: null, after: row };
     else if (!isDeepStrictEqual(before, row)) yield { snapshotId, kind: 'update', before, after: row };
   }
   for (const group of old.values()) {
-    for (const before of group) yield { snapshotId, kind: 'delete', before, after: null };
+    for (const before of group) {
+      signal?.throwIfAborted();
+      yield { snapshotId, kind: 'delete', before, after: null };
+    }
   }
 }

@@ -27,6 +27,7 @@ The reference program creates a fresh warehouse for each run. For both Java 1.4.
 3. TypeScript creates a second table, writes the corresponding history, checks the rows through Java and compacts the table.
 4. Java appends to that table and TypeScript reopens it and checks the rows.
 5. Additional tables exchange decimals, timestamps, dates, bytes, nested records and arrays with nullable elements.
+6. TypeScript looks up composite bucket keys in Java-written files. The checks cover key order, nullable strings, signed zeros and the distinction between finite values and `NaN`.
 
 The 2.1.1 suite also exercises thin primary-key Parquet files. The S3 suite runs the AWS SDK against an in-process HTTP server that implements the operations used by the adapter.
 

@@ -142,6 +142,11 @@ export function optionFields(schema: TableSchema, option: string): DataField[] {
   return value ? select(schema.fields, value.split(',').map(s => s.trim())) : [];
 }
 
+export function bucketFields(schema: TableSchema, primary = keys(schema)): DataField[] {
+  const explicit = optionFields(schema, 'bucket-key');
+  return explicit.length ? explicit : primary;
+}
+
 function names(input?: string | readonly string[]): string[] {
   return typeof input === 'string' ? [input] : [...(input ?? [])];
 }

@@ -52,6 +52,16 @@ public class Interop {
         if (args[0].equals("append")) {
             write(table, GenericRow.of(1, str("eu"), str("java"), 99L));
         }
+        if (args[0].equals("floats")) {
+            write(table, GenericRow.of(0, str("a"), 0.0f, -0.0d),
+                    GenericRow.of(1, str("a"), -0.0f, 0.0d),
+                    GenericRow.of(2, str("東京/abc"), 123.456f, 456.789d),
+                    GenericRow.of(3, null, 23.56f, 42.75d),
+                    GenericRow.of(4, str("a"), Float.NaN, 0.0d),
+                    GenericRow.of(5, str("a"), 0.0f, Double.NaN),
+                    GenericRow.of(6, str("a"), 0.0f, 0.0d));
+            return;
+        }
         if (args[0].equals("types")) {
             write(table, GenericRow.of(2, Decimal.fromUnscaledLong(12345, 12, 2),
                     Decimal.fromBigDecimal(new java.math.BigDecimal("-12345678901234567890.12"), 30, 2),
