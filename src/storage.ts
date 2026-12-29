@@ -98,8 +98,22 @@ export class MemoryStorage implements Storage {
 export function storage(location: Location): Storage {
   return typeof location === 'string' || location instanceof URL ? new LocalStorage(location) : location;
 }
-export async function createFile(io: Storage, path: string, bytes: Uint8Array, conflict = false) {
-  if (!(await io.create(path, bytes))) {
-    throw new PaimonError(conflict ? 'CONFLICT' : 'ALREADY_EXISTS', 'File already exists at ' + path);
+// True means this attempt owns the new object. An exact read-back can resolve
+// a lost response, but it cannot establish ownership for later cleanup.
+export async function createFile(io: Storage, path: string, bytes: Uint8Array,
+  mode: 'create' | 'alter' | 'stage' = 'create') {
+  const matches = async () => {
+    try { return Buffer.compare(bytes, await io.read(path)) === 0; }
+    catch { return false; }
+  };
+  try {
+    if (await io.create(path, bytes)) return true;
+  } catch (error) {
+    if (await matches()) return false;
+    throw error;
   }
+  // A retried conditional PUT to a generated UUID can report a collision.
+  // Schema IDs and tag names are shared by competing callers.
+  if (mode === 'stage' && await matches()) return false;
+  throw new PaimonError(mode === 'alter' ? 'CONFLICT' : 'ALREADY_EXISTS', 'File already exists at ' + path);
 }

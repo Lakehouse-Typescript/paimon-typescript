@@ -159,3 +159,38 @@ test('append and overwrite feeds stop between buffered changes with the supplied
     }
   }
 });
+
+for (const fileFormat of ['parquet', 'avro']) {
+  test(fileFormat + ' append replay opens only the files requested by the consumer', async () => {
+    const io = new MemoryStorage();
+    const first = await createTable(io, { id: s.int() }, { fileFormat });
+    const table = await first.append([{ id: 1 }, { id: 1 }, { id: 2 }], { maxRowsPerFile: 1 });
+    const paths = countReads(io);
+    const it = table.changes();
+    assert.deepEqual((await it.next()).value, { kind: 'insert', snapshotId: 1, before: null, after: { id: 1 } });
+    await it.return();
+    assert.equal(paths.length, 1);
+    assert.deepEqual((await Array.fromAsync(table.changes())).map(change => change.after.id), [1, 1, 2]);
+  });
+
+  test(fileFormat + ' bucket replay reads each historical schema once across compaction', async () => {
+    const io = new MemoryStorage();
+    const start = await createTable(io, { id: s.int(), label: s.string() }, { primaryKey: 'id', bucket: 8, fileFormat });
+    const rows = Array.from({ length: 32 }, (_, id) => ({ id, label: String(id) }));
+    const first = await start.append(rows);
+    const second = await first.compact();
+    const third = await second.upsert([{ id: 3, label: 'latest' }]);
+    const evolved = await third.alter({ rename: 'label', to: 'note' });
+    const read = io.read.bind(io);
+    let schemas = 0;
+    io.read = async path => {
+      if (path === 'schema/schema-0') schemas++;
+      return read(path);
+    };
+    const changes = await Array.fromAsync(evolved.changes());
+    assert.equal(schemas, 1);
+    assert.equal(changes.length, rows.length + 1);
+    assert.deepEqual(changes.at(-1), { kind: 'update', snapshotId: 3,
+      before: { id: 3, note: '3' }, after: { id: 3, note: 'latest' } });
+  });
+}

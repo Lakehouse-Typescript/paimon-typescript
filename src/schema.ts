@@ -9,7 +9,7 @@ export type DataType = string | {
   key?: DataType;
   value?: DataType;
 };
-export interface DataField { id: number; name: string; type: DataType; description?: string }
+export interface DataField { id: number; name: string; type: DataType; description?: string; defaultValue?: string }
 export interface TableSchema {
   version: number;
   id: number;
@@ -108,10 +108,10 @@ export function fieldsOf(shape: Shape, start = 0): DataField[] {
   });
 }
 
-export function allFields(fields: DataField[]): DataField[] {
+export function allFields(fields: DataField[], visitScalar?: (type: string) => void): DataField[] {
   const result: DataField[] = [];
   function visit(t: DataType) {
-    if (typeof t === 'string') return;
+    if (typeof t === 'string') return visitScalar?.(t);
     if (t.fields) visitFields(t.fields);
     if (t.element) visit(t.element);
     if (t.key) visit(t.key);
@@ -151,6 +151,17 @@ function names(input?: string | readonly string[]): string[] {
   return typeof input === 'string' ? [input] : [...(input ?? [])];
 }
 
+// Paimon stores these lists as trimmed, comma-separated names with no escaping.
+function encodeNames(option: string, input: string | readonly string[]) {
+  check(typeof input === 'string' || Array.isArray(input), 'Expected a column name or array for ' + option);
+  const columns = names(input);
+  for (const name of columns) {
+    check(typeof name === 'string' && name.length && name === name.trim() && !name.includes(','),
+      'Invalid column name for ' + option + '. Use an array for multiple columns and trim each name.');
+  }
+  return columns.join(',');
+}
+
 export function newSchema(shape: Shape, create: CreateOptions): TableSchema {
   const primaryKeys = names(create.primaryKey);
   const partitionKeys = names(create.partitionBy);
@@ -159,8 +170,9 @@ export function newSchema(shape: Shape, create: CreateOptions): TableSchema {
   const options = { 'file.format': 'parquet', ...create.options } as Record<string, string>;
   if (create.fileFormat) options['file.format'] = create.fileFormat;
   if (create.bucket !== undefined) options.bucket = String(create.bucket);
-  if (create.bucketKey) options['bucket-key'] = names(create.bucketKey).join(',');
-  if (create.sequenceField) options['sequence.field'] = names(create.sequenceField).join(',');
+  const { bucketKey, sequenceField } = create;
+  if (bucketKey !== undefined) options['bucket-key'] = encodeNames('bucketKey', bucketKey);
+  if (sequenceField !== undefined) options['sequence.field'] = encodeNames('sequenceField', sequenceField);
   if (primaryKeys.length) options.bucket ??= '1';
   const schema = {
     version: 3, id: 0, fields, highestFieldId: allFields(fields).length - 1, partitionKeys,
@@ -180,10 +192,16 @@ function validateFields(fields: DataField[]) {
     'Duplicate, empty or reserved column name ' + f.name);
     seen.add(f.name);
     integer(f.id, 'field id');
+    valid(f.defaultValue == null || typeof f.defaultValue === 'string', 'Invalid default value for ' + f.name);
     check(f.type && (typeof f.type === 'string' || typeof f.type.type === 'string'), 'Invalid field type');
     if (typeof f.type !== 'string' && f.type.fields) validateFields(f.type.fields);
     parquetType(f.type);
   }
+}
+
+function validateAvroScalar(type: string) {
+  supported(!base(type).startsWith('TIMESTAMP') || parameters(type)[0]! <= 6,
+    'Avro timestamps support up to microsecond precision');
 }
 
 export function validateSchema(schema: TableSchema, writing = false) {
@@ -232,10 +250,9 @@ export function validateSchema(schema: TableSchema, writing = false) {
     const format = (opts['file.format'] ?? 'parquet').toLowerCase();
     supported(['parquet', 'avro'].includes(format), 'Writes require Parquet or Avro');
     if (format === 'avro') {
-      for (const field of allFields(schema.fields)) {
+      // Array elements and map keys and values have types but no field IDs.
+      for (const field of allFields(schema.fields, validateAvroScalar)) {
         supported(/^[A-Za-z_][A-Za-z0-9_]*$/.test(field.name), 'Invalid Avro column name ' + field.name);
-        supported(!base(field.type).startsWith('TIMESTAMP') || parameters(field.type)[0]! <= 6,
-          'Avro timestamps support up to microsecond precision');
       }
     }
     supported((opts['bucket-function.type'] ?? 'default') === 'default', 'Writes require default bucketing');
@@ -277,7 +294,9 @@ export function parquetType(type: DataType): ParquetType {
   }
   if (/^TIMESTAMP\([0-9]\)( WITH LOCAL TIME ZONE)?$/.test(name)) {
     const ns = parameters(type)[0]! > 6;
-    return name.includes('ZONE') ? (ns ? 'timestamptz_ns' : 'timestamptz') : (ns ? 'timestamp_ns' : 'timestamp');
+    // The Paimon Parquet writer emits these twelve bytes as native INT96.
+    if (ns) return 'fixed[12]';
+    return name.includes('ZONE') ? 'timestamptz' : 'timestamp';
   }
   supported(false, 'Unsupported Paimon type ' + name);
 }

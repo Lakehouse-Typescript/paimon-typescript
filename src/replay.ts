@@ -1,4 +1,4 @@
-import { encodeRow } from './binary.js';
+import { keyReader, type KeyId } from './binary.js';
 import { diff, type Change } from './changes.js';
 import type { Entry } from './manifest.js';
 import { merged, planFiles } from './read.js';
@@ -21,12 +21,12 @@ const retainedKeys = 16384;
 
 /** Reuse winning versions while a sequence of commits only adds files. */
 export function replayAppends<R extends Row>(
-  io: Storage, schema: TableSchema, initial: Iterable<Entry>, signal?: AbortSignal,
+  io: Storage, schema: TableSchema, initial: Iterable<Entry>, schemas: Map<number, TableSchema>, signal?: AbortSignal,
 ) {
-  const key = keys(schema);
+  const keyOf = keyReader(keys(schema));
   const wins = newer(schema);
   const buckets = new Map<string, Bucket>();
-  const cache = new Map<Bucket, Map<string, Winner>>();
+  const cache = new Map<Bucket, Map<KeyId, Winner>>();
   let retained = 0;
 
   function bucketOf(entry: Entry) {
@@ -41,10 +41,10 @@ export function replayAppends<R extends Row>(
   for (const entry of initial) bucketOf(entry).files.push(entry);
 
   async function* versions(files: Entry[]) {
-    const plans = await planFiles(io, schema, files, () => true);
+    const plans = await planFiles(io, schema, files, schemas);
     for await (const record of merged(io, schema, plans, schema.fields, signal)) {
       signal?.throwIfAborted();
-      yield { id: encodeRow(key, record.row).toString('base64'), record };
+      yield { id: keyOf(record.row), record };
     }
   }
 
@@ -55,7 +55,7 @@ export function replayAppends<R extends Row>(
       retained -= cached.size;
       return cached;
     }
-    const state = new Map<string, Winner>();
+    const state = new Map<KeyId, Winner>();
     for await (const { id, record } of versions(bucket.files)) state.set(id, { order: state.size, record });
     return state;
   }

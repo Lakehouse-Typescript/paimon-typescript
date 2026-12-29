@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { encodeRow } from './binary.js';
+import { keyReader, type KeyId } from './binary.js';
 import { select, type Row, type TableSchema } from './schema.js';
 import { valueId } from './values.js';
 
@@ -13,8 +13,8 @@ export function* diff<R extends Row>(
 ): Generator<Change<R>> {
   signal?.throwIfAborted();
   const key = select(schema.fields, schema.primaryKeys);
-  const id = key.length ? (row: R) => encodeRow(key, row).toString('base64') : valueId;
-  const old = new Map<string, R[]>();
+  const id = key.length ? keyReader(key) : valueId;
+  const old = new Map<KeyId, R[]>();
   for (const row of previous) {
     const k = id(row);
     const group = old.get(k) ?? [];

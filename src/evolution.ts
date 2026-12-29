@@ -1,5 +1,5 @@
 import { check } from './errors.js';
-import { allFields, base, fieldsOf, optionFields, required, select, validateSchema,
+import { allFields, base, fieldsOf, optionFields, parameters, required, select, validateSchema,
   type Column, type TableSchema } from './schema.js';
 
 export type SchemaChange =
@@ -13,7 +13,9 @@ export type SchemaChange =
 function wider(from: string, to: string) {
   const ints = ['TINYINT', 'SMALLINT', 'INT', 'BIGINT'];
   return (ints.includes(from) && ints.indexOf(from) < ints.indexOf(to)) ||
-    (from === 'FLOAT' && to === 'DOUBLE');
+    (from === 'FLOAT' && to === 'DOUBLE') ||
+    (from.startsWith('TIMESTAMP(') && to.startsWith('TIMESTAMP(') &&
+      from.endsWith('ZONE') === to.endsWith('ZONE') && parameters(from)[0]! < parameters(to)[0]!);
 }
 
 export function changeSchema(original: TableSchema, changes: SchemaChange[]): TableSchema {

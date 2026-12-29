@@ -5,6 +5,18 @@ import { compare, decimalOptions } from './values.js';
 
 const headerSize = (count: number) => Math.ceil((count + 8) / 64) * 8;
 
+export type KeyId = string | number | bigint | boolean;
+
+// A single integer or text value already has the same identity in a Map.
+// Keep BinaryRow for composite keys, binary values and signed floating zeros.
+export function keyReader(fields: DataField[]): (row: Row) => KeyId {
+  const [field] = fields;
+  if (fields.length === 1 && field && /^(BOOLEAN|TINYINT|SMALLINT|INT|BIGINT|DATE|STRING)$/.test(base(field.type))) {
+    return row => row[field.name] as KeyId;
+  }
+  return row => encodeRow(fields, row).toString('base64');
+}
+
 // Paimon prefixes the little-endian BinaryRow with a big-endian field count.
 export function encodeRow(fields: DataField[], row: Row): Buffer {
   const header = headerSize(fields.length);
@@ -63,12 +75,19 @@ export function encodeRow(fields: DataField[], row: Row): Buffer {
 }
 
 export function decodeRow(fields: DataField[], bytes: Uint8Array): Row {
+  const read = binaryFieldReader(fields, bytes);
+  return Object.fromEntries(fields.map(({ name }, i) => [name, read(i)]));
+}
+
+// Statistics use the full source schema even for one projected column.
+export function binaryFieldReader(fields: DataField[], bytes: Uint8Array) {
   const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const header = headerSize(fields.length);
   const end = 4 + header + fields.length * 8;
   valid(b.length >= end && b.readInt32BE(0) === fields.length, 'Invalid BinaryRow arity or length');
-  return Object.fromEntries(fields.map(({ name, type }, i) => {
-    if (b[5 + (i >> 3)]! & (1 << (i & 7))) return [name, null];
+  return (i: number) => {
+    if (b[5 + (i >> 3)]! & (1 << (i & 7))) return null;
+    const { type } = fields[i]!;
     const pos = 4 + header + i * 8;
     const t = base(type);
     const size = b.readUInt32LE(pos);
@@ -101,8 +120,8 @@ export function decodeRow(fields: DataField[], bytes: Uint8Array): Row {
           value = t === 'STRING' || t.includes('CHAR') ? data.toString() : Uint8Array.from(data);
         }
     }
-    return [name, value];
-  }));
+    return value;
+  };
 }
 
 // The default bucket function hashes the row body as aligned 32-bit words.

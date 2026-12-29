@@ -70,7 +70,6 @@ function convert(type: DataType, v: unknown, writing: boolean, name: string): un
   if (t.startsWith('TIMESTAMP') && parameters(type)[0]! <= 3) {
     return writing ? (v as bigint) / 1000n : (v as bigint) * 1000n;
   }
-  if (!writing && v instanceof Uint8Array) return Uint8Array.from(v);
   return v;
 }
 
@@ -78,15 +77,33 @@ function convertRow(fields: DataField[], row: Row, writing: boolean, path = ''):
   return Object.fromEntries(fields.map(f => [f.name, convert(f.type, row[f.name], writing, path + f.name)]));
 }
 
+// Most Avro scalars already have the table representation. The file reader
+// projects by field ID after it has consumed the hidden key and version fields.
+function conversions(fields: DataField[], writing: boolean) {
+  const selected = fields.filter(({ type }) => {
+    if (typeof type !== 'string') return true;
+    const t = base(type);
+    return t.startsWith('DECIMAL') || (t.startsWith('TIMESTAMP') && parameters(type)[0]! <= 3);
+  });
+  if (!selected.length) return;
+  return (row: Row) => {
+    const converted = { ...row };
+    for (const { type, name } of selected) converted[name] = convert(type, row[name], writing, name);
+    return converted;
+  };
+}
+
 export function avroData(fields: DataField[], rows: Row[]) {
   const schema = { ...record('record', fields), namespace: 'org.apache.paimon.avro.generated' };
-  return writeAvro(schema, rows.map(r => convertRow(fields, r, true)), { codec: 'zstandard' });
+  const encode = conversions(fields, true);
+  return writeAvro(schema, encode ? rows.map(encode) : rows, { codec: 'zstandard' });
 }
 
 export async function* avroRows(file: RangeFile, fields: DataField[], signal?: AbortSignal) {
   const source = { size: file.size, readRange: file.read.bind(file) };
+  const decode = conversions(fields, false);
   for await (const record of streamAvro(source, signal ? { signal } : {})) {
     const row = record as Row;
-    yield { ...convertRow(fields, row, false), _SEQUENCE_NUMBER: row._SEQUENCE_NUMBER, _VALUE_KIND: row._VALUE_KIND };
+    yield decode ? decode(row) : row;
   }
 }

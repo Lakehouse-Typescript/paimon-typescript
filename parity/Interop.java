@@ -10,12 +10,23 @@ public class Interop {
         return value == null ? null : BinaryString.fromString(value);
     }
 
+    static long nanos(Timestamp value) {
+        return value.getMillisecond() * 1000000L + value.getNanoOfMillisecond();
+    }
+
     static void write(Table table, GenericRow... rows) throws Exception {
         var builder = table.newBatchWriteBuilder();
         try (var write = builder.newWrite(); var commit = builder.newCommit()) {
             for (var row : rows) write.write(row);
             commit.commit(write.prepareCommit());
         }
+    }
+
+    static SchemaManager schemaManager(LocalFileIO io, Path path) throws Exception {
+        String name = "org.apache.paimon.schema." + (SchemaManager.class.isInterface()
+                ? "FileSystemSchemaManager" : "SchemaManager");
+        return (SchemaManager) Class.forName(name)
+                .getConstructor(org.apache.paimon.fs.FileIO.class, Path.class).newInstance(io, path);
     }
 
     public static void main(String[] args) throws Exception {
@@ -31,13 +42,64 @@ public class Interop {
                     .option("file.format", args[3]);
             if (keyed) builder.primaryKey("region", "id").option("bucket", "3");
             if (args.length > 4) builder.option("data-file.thin-mode", "true");
-            String name = "org.apache.paimon.schema." + (SchemaManager.class.isInterface()
-                    ? "FileSystemSchemaManager" : "SchemaManager");
-            SchemaManager manager = (SchemaManager) Class.forName(name)
-                    .getConstructor(org.apache.paimon.fs.FileIO.class, Path.class).newInstance(io, path);
-            manager.createTable(builder.build());
+            schemaManager(io, path).createTable(builder.build());
+        }
+        if (args[0].equals("defaults")) {
+            schemaManager(io, path).commitChanges(
+                    SchemaChange.addColumn("amount", DataTypes.BIGINT()),
+                    SchemaChange.updateColumnDefaultValue(new String[]{"label"}, "'java'"),
+                    SchemaChange.updateColumnDefaultValue(new String[]{"amount"}, "9007199254740993"));
+        }
+        if (args[0].equals("decimal-defaults")) {
+            schemaManager(io, path).commitChanges(
+                    SchemaChange.updateColumnDefaultValue(new String[]{"amount"}, "1234"),
+                    SchemaChange.updateColumnDefaultValue(new String[]{"rounded"}, "-999.995"),
+                    SchemaChange.updateColumnDefaultValue(new String[]{"boundary"}, "999.994"));
+        }
+        if (args[0].equals("widen-time")) {
+            schemaManager(io, path).commitChanges(
+                    SchemaChange.updateColumnType("event", DataTypes.TIMESTAMP(9)),
+                    SchemaChange.updateColumnType(new String[]{"details", "original"}, DataTypes.TIMESTAMP(9), false),
+                    SchemaChange.renameColumn(new String[]{"details", "original"}, "renamed"));
         }
         var table = FileStoreTableFactory.create(io, path);
+        if (args[0].equals("read-boundaries")) {
+            var read = table.newReadBuilder();
+            try (var rows = read.newRead().createReader(read.newScan().plan())) {
+                rows.forEachRemaining(row -> System.out.println("ROW " + nanos(row.getTimestamp(0, 7)) + "|" +
+                        nanos(row.getTimestamp(1, 8)) + "|" + nanos(row.getTimestamp(2, 9))));
+            }
+            return;
+        }
+        if (args[0].equals("widen-time") || args[0].equals("read-time")) {
+            if (args[0].equals("widen-time")) {
+                write(table, GenericRow.of(2, Timestamp.fromEpochMillis(2022, 123456),
+                        GenericRow.of(Timestamp.fromEpochMillis(-2022, 987654), str("java"))));
+            }
+            var read = table.newReadBuilder();
+            try (var rows = read.newRead().createReader(read.newScan().plan())) {
+                rows.forEachRemaining(row -> System.out.println("ROW " + row.getInt(0) + "|" +
+                        nanos(row.getTimestamp(1, 9)) + "|" + nanos(row.getRow(2, 2).getTimestamp(0, 9))));
+            }
+            return;
+        }
+        if (args[0].equals("decimal-defaults") || args[0].equals("read-decimals")) {
+            if (args[0].equals("decimal-defaults")) write(table, GenericRow.of(1, null, null, null));
+            var decimals = table.newReadBuilder();
+            try (var rows = decimals.newRead().createReader(decimals.newScan().plan())) {
+                rows.forEachRemaining(row -> System.out.println("ROW " + row.getInt(0) + "|" +
+                        (row.isNullAt(1) ? null : row.getDecimal(1, 5, 2)) + "|" +
+                        (row.isNullAt(2) ? null : row.getDecimal(2, 5, 2)) + "|" +
+                        (row.isNullAt(3) ? null : row.getDecimal(3, 5, 2))));
+            }
+            return;
+        }
+        if (args[0].equals("defaults")) {
+            write(table, GenericRow.of(2, str("eu"), null, null));
+        }
+        if (args[0].equals("tag")) {
+            table.createTag("native", 1L);
+        }
         if (args[0].equals("create")) {
             write(table, GenericRow.of(1, str("eu"), str("first"), 12L),
                          GenericRow.of(2, str("eu"), str("other"), 20L),

@@ -1,10 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { diff, type Change } from './changes.js';
-import { check, observeRejectedInputs, requireSynchronous } from './errors.js';
+import { check, observeRejectedInputs, requireSynchronous, valid } from './errors.js';
 import { changeSchema, type SchemaChange } from './evolution.js';
 import { applyEntry, deltaEntries, identity, inventory, type DataFile, type Entry, type Inventory } from './manifest.js';
 import { freeze, ids, json, resolveSnapshot, schemaAt, snapshotAt, type OpenOptions, type Snapshot } from './metadata.js';
-import { merged, planFiles, query, scan, type Predicate, type ReadOptions } from './read.js';
+import { checkTimestampRange, merged, planFiles, query, scan, type Planned, type Predicate, type ReadOptions } from './read.js';
 import { replayAppends } from './replay.js';
 import { newSchema, select, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
@@ -13,6 +14,55 @@ import { assertCurrent, captureWriteOptions, commit, groupKey,
   type CapturedWriteOptions, type Mutation, type Removal, type WriteOptions } from './write.js';
 
 type Name<R extends Row> = keyof R & string;
+
+function checkCheckpoint(expected: Snapshot, actual: Snapshot, tagged: boolean) {
+  const pinned: Record<string, unknown> = { ...expected };
+  const stored: Record<string, unknown> = { ...actual };
+  if (tagged) {
+    delete pinned.tagCreateTime;
+    delete pinned.tagTimeRetained;
+    // Java 1.4 tags omit these newer fields even when tagging a 2.x snapshot.
+    for (const field of ['uuid', 'writerVersion', 'operation']) {
+      if (!Object.hasOwn(pinned, field)) delete stored[field];
+    }
+  }
+  check(isDeepStrictEqual(pinned, stored), 'Snapshot ' + expected.id + ' was replaced. Refresh before replaying.', 'CONFLICT');
+}
+
+async function changeSnapshot(io: Storage, id: number) {
+  try {
+    return await snapshotAt(io, id);
+  } catch (error) {
+    // List only to distinguish a gap from a storage or decoding failure.
+    const history = await ids(io, 'snapshot').catch(() => undefined);
+    check(!history || history.includes(id), 'Missing snapshot ' + id + ' in change range', 'NOT_FOUND');
+    throw error;
+  }
+}
+
+async function* changeRange(io: Storage, after: number, expected: Snapshot, tagged: boolean, signal?: AbortSignal) {
+  let next = after + 1;
+  let pinned: Snapshot | undefined;
+  for (;;) {
+    // Keep the first pull cheap. Before yielding any subsequent batch, verify
+    // the end again *after* reading its descriptors, in case a restore reused IDs.
+    const stop = Math.min(next + (pinned ? 16 : 1), expected.id);
+    const batch: Snapshot[] = [];
+    while (next < stop) {
+      signal?.throwIfAborted();
+      batch.push(await changeSnapshot(io, next++));
+    }
+    signal?.throwIfAborted();
+    const end = await changeSnapshot(io, expected.id);
+    checkCheckpoint(pinned ?? expected, end, !pinned && tagged);
+    pinned = end;
+    yield* batch;
+    if (next === expected.id) {
+      yield end;
+      return;
+    }
+  }
+}
 
 function capturePatch(schema: TableSchema, patch: unknown) {
   try {
@@ -35,11 +85,14 @@ export class Table<R extends Row = Row> {
   readonly schema: TableSchema;
   readonly snapshot: Snapshot | undefined;
   readonly #io: Storage;
+  readonly #tagged: boolean;
   #inventory: Promise<Inventory> | undefined;
+  #planning: Promise<Planned[]> | undefined;
 
   /** @internal */
-  constructor(io: Storage, schema: TableSchema, snapshot?: Snapshot) {
+  constructor(io: Storage, schema: TableSchema, snapshot?: Snapshot, tagged = false) {
     this.#io = io;
+    this.#tagged = tagged;
     this.schema = freeze(schema);
     this.snapshot = freeze(snapshot);
   }
@@ -51,6 +104,16 @@ export class Table<R extends Row = Row> {
       this.#inventory = undefined;
       throw e;
     });
+  }
+
+  // One handle pins the same files and source schemas across lookups.
+  #plans() {
+    return this.#planning ??= this.#files()
+      .then(({ files }) => planFiles(this.#io, this.schema, files))
+      .catch(error => {
+        this.#planning = undefined;
+        throw error;
+      });
   }
 
   refresh(): Promise<Table<R>> { return openTable<R>(this.#io); }
@@ -84,22 +147,29 @@ export class Table<R extends Row = Row> {
 
   async plan(options: Pick<ReadOptions<R>, 'where'> = {}): Promise<DataFile[]> {
     const q = query(this.schema, options);
-    return (await planFiles(this.#io, this.schema, (await this.#files()).files, q.possible)).map(p => p.file);
+    return (await this.#plans()).filter(q.possible).map(({ file }) => ({ ...file, partition: { ...file.partition } }));
   }
   async *scan<K extends Name<R> = Name<R>>(options: ReadOptions<R, K> = {}): AsyncGenerator<Pick<R, K>> {
     // The first pull owns the selection, including while the inventory loads.
     const q = query(this.schema, options);
-    yield* scan<R, K>(this.#io, this.schema, (await this.#files()).files, q);
+    if (q.limit === 0) return;
+    yield* scan<R, K>(this.#io, this.schema, await this.#plans(), q);
   }
   async read<K extends Name<R> = Name<R>>(options: ReadOptions<R, K> = {}): Promise<Pick<R, K>[]> {
     return Array.fromAsync(this.scan(options));
   }
   async count(where?: Predicate<R>): Promise<number> {
-    if (where === undefined && !this.schema.primaryKeys.length) {
-      return (await this.plan()).reduce((n, f) => n + f.rowCount, 0);
-    }
+    const q = query<R>(this.schema, { columns: [], ...(where !== undefined && { where }) });
+    const plans = await this.#plans();
     let count = 0;
-    for await (const _ of this.scan({ columns: [], ...(where !== undefined && { where }) })) count++;
+    // Every row in an append file has its manifest partition. Keyed rows
+    // still need version selection, including tombstones and late arrivals.
+    if (!this.schema.primaryKeys.length && q.partitionOnly) {
+      for (const { file } of plans) if (where === undefined || q.test(file.partition)) count += file.rowCount;
+      valid(Number.isSafeInteger(count), 'Row count exceeds the safe range');
+      return count;
+    }
+    for await (const _ of scan<R, Name<R>>(this.#io, this.schema, plans, q)) count++;
     return count;
   }
   async get(key: Partial<R>): Promise<R | undefined> {
@@ -110,14 +180,7 @@ export class Table<R extends Row = Row> {
   }
 
   async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: CapturedWriteOptions) {
-    try {
-      options.signal?.throwIfAborted();
-      // Capture caller-owned rows, including nested values, before the first await.
-      for (const mutation of mutations) mutation.row = normalizeRow(this.schema.fields, mutation.row);
-    } catch (error) {
-      observeRejectedInputs(mutations);
-      throw error;
-    }
+    options.signal?.throwIfAborted();
     const snap = await commit(this.#io, this.schema, this.snapshot, await this.#files(), mutations, remove, kind, options);
     return new Table<R>(this.#io, this.schema, snap);
   }
@@ -134,6 +197,10 @@ export class Table<R extends Row = Row> {
         check(Object.hasOwn(rows, i), 'Missing row at index ' + i);
         mutations.push({ row: rows[i]!, kind: 0 });
       }
+      // Capture external values before the first await. Rewrites already own their decoded rows
+      // and validated patches, including untouched IEEE values from Java files.
+      options.signal?.throwIfAborted();
+      for (const mutation of mutations) mutation.row = normalizeRow(this.schema.fields, mutation.row);
     } catch (error) {
       observeRejectedInputs([mutations, rows]);
       throw error;
@@ -192,12 +259,12 @@ export class Table<R extends Row = Row> {
       options.signal?.throwIfAborted();
       return { ...row, ...capturePatch(this.schema, partial) };
     };
-    const plans = await planFiles(this.#io, this.schema, (await this.#files()).files, q.possible);
+    const plans = (await this.#plans()).filter(q.possible);
     const remove: Entry[] = [];
     const changes: Mutation[] = [];
     const keyed = this.schema.primaryKeys.length > 0;
     if (keyed) {
-      for await (const { row, kind } of merged(this.#io, this.schema, plans, q.fields, options.signal)) {
+      for await (const { row, kind } of merged(this.#io, this.schema, plans, q.fields, options.signal, q.earlyFilters)) {
         if (kind % 2 || !matches(row)) continue;
         changes.push(patch ? { row: update(row), kind: 2 } : { row, kind: 3 });
       }
@@ -224,7 +291,7 @@ export class Table<R extends Row = Row> {
   async compact(input: WriteOptions = {}): Promise<Table<R>> {
     const options = captureWriteOptions(input);
     const files = (await this.#files()).files;
-    const plans = await planFiles(this.#io, this.schema, files, () => true);
+    const plans = await this.#plans();
     const rows: Mutation[] = [];
     for await (const rec of merged(this.#io, this.schema, plans, this.schema.fields, options.signal)) {
       // Ordering fields can keep a late insert older than a delete even after compaction.
@@ -234,8 +301,9 @@ export class Table<R extends Row = Row> {
   }
   async alter(...changes: SchemaChange[]): Promise<Table> {
     const schema = changeSchema(this.schema, changes);
+    await checkTimestampRange(this.#io, this.schema, schema, () => this.#plans());
     await assertCurrent(this.#io, this.schema, this.snapshot);
-    await createFile(this.#io, 'schema/schema-' + schema.id, json(schema), true);
+    await createFile(this.#io, 'schema/schema-' + schema.id, json(schema), 'alter');
     return new Table(this.#io, schema, this.snapshot);
   }
 
@@ -244,34 +312,42 @@ export class Table<R extends Row = Row> {
     check(Number.isSafeInteger(after) && after >= 0 && after <= this.snapshotId, 'Invalid starting snapshot');
     signal?.throwIfAborted();
     if (after === this.snapshotId) return;
-    const history = new Set(await ids(this.#io, 'snapshot'));
     const live = new Map<string, Entry>();
     const keyed = this.schema.primaryKeys.length > 0;
     let replay: ReturnType<typeof replayAppends<R>> | undefined;
     if (after) {
-      check(history.has(after), 'Missing snapshot ' + after + ' in change range', 'NOT_FOUND');
+      const start = await changeSnapshot(this.#io, after);
       if (keyed) {
-        const initial = await inventory(this.#io, await snapshotAt(this.#io, after));
+        const initial = await inventory(this.#io, start);
         for (const entry of initial.files) live.set(identity(entry), entry);
       }
     }
     const all = query<R>(this.schema, signal ? { signal } : {});
-    const rows = (entries: Entry[]) =>
-      Array.fromAsync(scan<R, Name<R>>(this.#io, this.schema, entries, all)) as Promise<R[]>;
-    for (let id = after + 1; id <= this.snapshotId; id++) {
+    // A history can contain hundreds of buckets written under the same earlier schema.
+    const schemas = new Map([[this.schema.id, this.schema]]);
+    const io = this.#io;
+    const schema = this.schema;
+    async function* stream(entries: Entry[]) {
+      yield* scan<R, Name<R>>(io, schema, await planFiles(io, schema, entries, schemas), all);
+    }
+    const rows = (entries: Entry[]) => Array.fromAsync(stream(entries)) as Promise<R[]>;
+    for await (const snap of changeRange(io, after, this.snapshot!, this.#tagged, signal)) {
       signal?.throwIfAborted();
-      check(history.has(id), 'Missing snapshot ' + id + ' in change range', 'NOT_FOUND');
-      const snap = await snapshotAt(this.#io, id);
+      const id = snap.id;
       const delta = await deltaEntries(this.#io, snap);
       if (!keyed) {
         // Append tables need just the files retired and introduced by this commit.
-        if (snap.commitKind !== 'COMPACT') {
+        if (snap.commitKind === 'COMPACT') continue;
+        if (delta.every(e => e._KIND === 0)) {
+          // Each added row is a distinct event, including repeated equal rows.
+          for await (const after of stream(delta)) yield { snapshotId: id, kind: 'insert', before: null, after: after as R };
+        } else {
           const before = await rows(delta.filter(e => e._KIND === 1));
           const afterRows = await rows(delta.filter(e => e._KIND === 0));
           yield* diff(this.schema, before, afterRows, id, signal);
         }
       } else if (snap.commitKind === 'APPEND' && delta.every(e => e._KIND === 0)) {
-        replay ??= replayAppends<R>(this.#io, this.schema, live.values(), signal);
+        replay ??= replayAppends<R>(this.#io, this.schema, live.values(), schemas, signal);
         for (const entry of delta) applyEntry(live, entry);
         yield* replay(delta, id);
       } else {
@@ -291,13 +367,20 @@ export class Table<R extends Row = Row> {
 
   async *watch(options: WatchOptions = {}): AsyncGenerator<Change<R>> {
     let after = options.after ?? this.snapshotId;
+    let cursor = after === this.snapshotId ? this.snapshot : undefined;
     const ms = options.intervalMs ?? 1000;
     check(Number.isSafeInteger(ms) && ms > 0 && ms <= 2147483647, 'Invalid polling interval');
     for (;;) {
       options.signal?.throwIfAborted();
       const latest = await this.refresh();
+      if (cursor) {
+        check(latest.snapshotId >= cursor.id, 'History moved behind the watch cursor. Refresh before replaying.', 'CONFLICT');
+        const stored = latest.snapshotId === cursor.id ? latest.snapshot! : await snapshotAt(this.#io, cursor.id);
+        checkCheckpoint(cursor, stored, cursor === this.snapshot && this.#tagged);
+      }
       yield* latest.changes(after, options.signal);
       after = latest.snapshotId;
+      cursor = latest.snapshot;
       await delay(ms, undefined, { signal: options.signal });
     }
   }
@@ -320,6 +403,7 @@ export async function openTable<R extends Row = Row>(location: Location, options
   const historical = snapshotId !== undefined || tag !== undefined || asOf !== undefined;
   const snap = await resolveSnapshot(io, snapshotId, tag, asOf);
   const schemaId = historical ? snap?.schemaId : (await ids(io, 'schema')).at(-1);
+  if (snap) valid(schemaId !== undefined && schemaId >= snap.schemaId, 'Missing schema for snapshot ' + snap.id);
   check(schemaId !== undefined, 'Paimon table not found', 'NOT_FOUND');
-  return new Table<R>(io, await schemaAt(io, schemaId), snap);
+  return new Table<R>(io, await schemaAt(io, schemaId), snap, tag !== undefined);
 }

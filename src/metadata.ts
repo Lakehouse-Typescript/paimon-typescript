@@ -61,8 +61,13 @@ export async function snapshotAt(io: Storage, id: number | string): Promise<Snap
   const snap = await readJson<Snapshot>(io, path);
   valid(snap && integer(snap.id, 'snapshot id') > 0 && (typeof id === 'string' || id === snap.id), 'Mismatched snapshot id');
   supported([1, 2, 3].includes(snap.version), 'Unsupported snapshot version ' + snap.version);
+  supported(['APPEND', 'OVERWRITE', 'COMPACT', 'ANALYZE'].includes(snap.commitKind),
+    'Unsupported snapshot commit kind ' + snap.commitKind);
   integer(snap.schemaId, 'schema id');
   integer(snap.timeMillis, 'snapshot timestamp');
+  for (const count of [snap.totalRecordCount, snap.deltaRecordCount]) {
+    if (count != null) valid(typeof count === 'bigint' || Number.isSafeInteger(count), 'Invalid snapshot record count');
+  }
   component(snap.baseManifestList);
   component(snap.deltaManifestList);
   return snap;

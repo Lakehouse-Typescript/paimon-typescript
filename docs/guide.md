@@ -51,7 +51,9 @@ Use distinct map keys after conversion to the declared type. For example,
 nested keys compare by content. If keys collide, the write reports
 `INVALID_ARGUMENT` with the field path before staging files.
 
-Use `timestamp` for wall-clock values on a timezone-free epoch timeline and `timestampLtz` for instants. Avro supports timestamps through microsecond precision. Use Parquet for nanosecond values.
+Use `timestamp` for wall-clock values on a timezone-free epoch timeline and `timestampLtz` for instants. Avro supports timestamps through microsecond precision. Use Parquet for nanosecond values. These precision limits also apply to array elements, map keys and map values. Paimon checks them before publishing a new schema.
+
+For precisions 7 through 9, new Parquet files use Paimon's native INT96 layout for compatibility with Java 1.4 and 2.1. Existing INT64 nanosecond files can share a snapshot with INT96 files. Compaction writes the current layout. When reading the Parquet files directly, select nanosecond precision for INT96 in readers that default to microseconds.
 
 ## Plan and scan
 
@@ -71,13 +73,33 @@ An equality object combines its fields with AND. It uses partition values and av
 
 You can reuse a key or filter across concurrent reads. `get`, `count`, `plan` and `read` capture the selection when called. A lazy `scan` captures it on the first pull. The original abort signal stays active throughout the scan.
 
+Each result owns its binary values, including bytes in nested rows, arrays, map keys and map values. You can edit a returned byte array while a scan or change stream continues. The remaining rows keep their original values.
+
+Append scans check equality filters on matching source types before building the full result row. Historical names follow their field IDs, and widened columns are compared in the current schema.
+
 Use synchronous callbacks for filters and updates. A filter receives a copy of the full logical row and returns `true` or `false`. An update callback returns an object with the columns to change. Each matching result keeps its original values until you explicitly update them.
 
-Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
+Primary-key scans use equality conditions on key columns to narrow the rows held in memory. They merge every version of each matching key before testing its other values. For example, `where: { id: 7, status: 'open' }` checks the status of the latest version of order 7. The same rule applies to updates and deletes.
+
+On thin Parquet tables, `columns` also narrows the data pages read from storage. The scan includes the primary key, sequence and filter columns it needs to identify the winning row.
+
+`plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
+
+For append tables, `count({ region: 'eu' })` sums the recorded row counts of matching files when `region` is a partition column. You can filter on any subset of the partition columns, including a null partition value. Keyed counts merge updates and deletes before counting the visible rows.
+
+File planning checks each column's bounds and null count together. When those hints disagree, the scan checks that column against the data and continues using consistent hints from other columns. On keyed tables the planner also checks the bounds against the first and last keys before skipping a file.
+
+Reuse a table handle for repeated lookups. It resolves the file paths and historical schemas once and shares that work across concurrent reads. Each `plan()` result has its own file and partition objects. Use `refresh()` to start with a fresh inventory.
+
+For wide tables, equality filters resolve column IDs once per historical schema and read just the matching statistics. A filter can use a different set of columns from your projection.
 
 ## Change data
 
-Choose `primaryKey` for deduplication. Include all partition columns and at least one additional key column. The default is a single fixed bucket. Set `bucket` to distribute keys, and `bucketKey` to choose a subset of the non-partition primary key. With `sequenceField`, the greatest field value wins by default. A later internal sequence breaks ties.
+Choose `primaryKey` for deduplication. Include all partition columns and at least one additional key column. The default is a single fixed bucket. Set `bucket` to distribute keys, and `bucketKey` to choose a subset of the non-partition primary key.
+
+With `sequenceField`, the greatest field value wins by default. Set `options: { 'sequence.field.sort-order': 'descending' }` to prefer the smallest value. In either order, a present value wins over null. Equal values, including two nulls, move the comparison to the next field. A later internal sequence breaks ties.
+
+Pass a single column name or an ordered array to `sequenceField` and `bucketKey`. For example, `sequenceField: ['revision', 'step']` compares the revision first and uses the step to break ties. Trim leading and trailing spaces from each name. Reserve commas for separating names in raw Paimon options, such as `options: { 'sequence.field': 'revision,step' }`.
 
 ```ts
 const corrected = await first.update({ device: 'a1' }, row => ({
@@ -95,7 +117,9 @@ Use plain objects with enumerable string keys for rows, nested rows, equality fi
 
 An `update` or `delete` predicate receives its own copy of the row. An update callback receives a fresh copy of the original row and returns the columns to change. Each result is captured before the next callback, so a callback can reuse nested values across rows.
 
-`overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering.
+`overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering. Compaction and updates preserve untouched floating-point values from Java files, including NaN.
+
+Keep one fixed bucket layout per primary-key partition. After changing the bucket count or bucket key in another engine, use `compact()` to redistribute existing rows or supply the complete replacement data with `overwritePartitions(rows)` or `overwrite(rows)`. New partitions can use the new layout immediately. The writer checks each affected partition before staging data files.
 
 Each write, including compaction, captures `maxRowsPerFile` and `properties` when called. Use a plain object with enumerable string keys and string values for commit metadata, such as `{ properties: { offset: '20' } }`. You can reuse the options for the next batch while this write is pending. The original `signal` stays active through the final check before snapshot publication.
 
@@ -116,9 +140,13 @@ Use `history()`, `schemas()`, and `tags()` to list metadata. Tags store the snap
 
 `changes(after)` starts just after the supplied ID and runs through the handle's snapshot. Use 0 to replay from the beginning. Keep the snapshots and files in the requested range available. Each change describes the net logical result of a commit. Append tables preserve duplicate counts when comparing added and retired files. Maps compare by key and value regardless of insertion order. Arrays compare in element order.
 
+On append tables, commits that only add files stream insert events as you request them. Break the loop after a sample to leave the remaining data files unopened. One replay shares each historical schema across buckets and commits.
+
 On primary-key tables, replay merges new files into the latest rows for each affected bucket. It keeps up to 16,384 keys across recent buckets, or one larger bucket. When replay resumes partway through history, it loads each bucket's starting state on first use. Compaction preserves the logical rows and refreshes the file inventory for subsequent changes.
 
 `watch({ after, intervalMs, signal })` polls for new snapshots and yields the same change records. It starts at the handle's current snapshot by default. Persist progress after consuming every change for a snapshot. An AbortController stops a poll or scan.
+
+Replay checks the handle's end snapshot before yielding the first change. A watcher also verifies the last snapshot it consumed. If a restore replaces that checkpoint or moves the head behind it, the watcher reports `CONFLICT`. Refresh the handle and choose a starting snapshot from the restored history.
 
 ## Evolve the schema
 
@@ -132,6 +160,12 @@ const revised = await compacted.alter(
 ```
 
 Schema changes publish a new schema version. Read the latest schema with `openTable`, or the schema of a specific data commit with `at`. Renames preserve field IDs. Newly added nullable columns read as null in earlier files. Use `{ drop: 'quality' }` to remove a column or `{ widen: 'quality', to: s.bigint() }` to widen signed integers. Float columns widen to double. Keep partition, primary-key, bucket, and ordering columns stable. The returned handle uses the general row type after a dynamic schema change.
+
+Use `{ widen: 'event', to: s.timestamp(9) }` to increase the precision of a wall-clock timestamp, or `s.timestampLtz(9)` for an instant. Moving from precision 6 to 9 preserves the time and changes the bigint unit. For example, `1234567n` microseconds becomes `1234567000n` nanoseconds. The table checks the signed 64-bit range before publishing the change, using file statistics where available.
+
+Tables evolved in Java can carry a `defaultValue` literal on a top-level field. Appends, upserts and overwrites apply it to omitted and null inputs before bucketing and sequence comparison. An update applies defaults to the fields you explicitly set to null. Earlier rows and untouched columns keep their values through replay and compaction.
+
+Defaults support strings, binary values, booleans, integers, floating-point values, decimals, dates and timestamps. For local-time-zone timestamps, supply the instant explicitly in the units shown above.
 
 ## Local warehouses and S3
 
@@ -164,5 +198,11 @@ Use an endpoint with consistent listings, byte-range reads and [conditional obje
 ## Concurrency and resource use
 
 Writers publish a snapshot after its data, manifests, and manifest lists are ready. Local publication uses a same-directory hard link. Snapshot discovery reads committed filenames, with `LATEST` and `EARLIEST` maintained as hints for other engines. Concurrent writers compete for a single snapshot ID. On a `PaimonError` with code `CONFLICT`, refresh the handle and recompute the intended change. Coordinate schema changes and table maintenance with other writers.
+
+Writers verify the stored schema and snapshot against the handle before staging and again before publication. Readers check the declared file counts and record totals against the manifests. A cancelled write or confirmed conflict triggers cleanup of the files created by that attempt. If a storage response leaves publication uncertain, the writer keeps the staged files available. Refresh the table and check the snapshot and commit properties before retrying.
+
+After a lost creation response, the writer compares the stored schema, tag, data file or manifest with the intended bytes. An exact match lets the operation continue. For snapshots, the writer verifies the complete commit metadata. Cleanup removes only objects whose exclusive creation the writer confirmed.
+
+Small data files upload in groups of up to four, keeping the original order in the manifest. Each group covers up to 100,000 rows or one larger file when you set a higher `maxRowsPerFile`.
 
 Use `scan` for incremental consumption. The append reader streams data files. The primary-key reader retains the winning records for one partition and bucket at a time. Writes group the input batch in memory, and compaction collects the merged result. Size batches and buckets for the available memory. Keep expired snapshots and unreferenced file cleanup under the warehouse's retention policy.

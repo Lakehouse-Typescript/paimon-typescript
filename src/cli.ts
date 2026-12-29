@@ -32,6 +32,7 @@ function help(command?: string) {
     '  --limit <n>        Limit rows from read');
   if (!command || command === 'changes') lines.push('  --after <id>       Start changes after a snapshot (default 0)');
   lines.push('  -h, --help         Show this help', '  --version          Print the package version');
+  if (!command) lines.push('', 'Example:', `  ${cli} read ./orders --columns id,total --limit 10`);
   console.log(lines.join('\n'));
 }
 

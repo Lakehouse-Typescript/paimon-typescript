@@ -76,6 +76,51 @@ test('sequence fields handle late arrivals, tie breaks and compacted tombstones'
   assert.equal(await (await t.upsert([{ ...updated, seq: 8n }])).count(), 1);
 });
 
+for (const fileFormat of ['parquet', 'avro']) {
+  test(fileFormat + ' descending sequence fields prefer present values before comparing later fields', async () => {
+    const table = await createTable(new MemoryStorage(), {
+      id: s.int(), rev: s.nullable(s.int()), step: s.nullable(s.int()), note: s.string(),
+    }, { fileFormat, primaryKey: 'id', sequenceField: ['rev', 'step'],
+      options: { 'sequence.field.sort-order': 'descending' } });
+    const first = [
+      { id: 1, rev: 3, step: 1, note: 'present' },
+      { id: 2, rev: null, step: null, note: 'initial' },
+      { id: 3, rev: 1, step: 3, note: 'larger' },
+      { id: 4, rev: null, step: null, note: 'earlier' },
+    ];
+    const second = [
+      { id: 1, rev: null, step: 0, note: 'missing' },
+      { id: 2, rev: null, step: 2, note: 'present' },
+      { id: 3, rev: 1, step: 2, note: 'smaller' },
+      { id: 4, rev: null, step: null, note: 'later' },
+    ];
+    const expected = [first[0], ...second.slice(1)];
+    const original = await table.upsert(first);
+    const latest = await original.upsert(second);
+    assert.deepEqual(await latest.read(), expected);
+    assert.deepEqual(await latest.read({ where: { note: 'present' }, columns: ['id'] }), [{ id: 1 }, { id: 2 }]);
+    assert.deepEqual(await Array.fromAsync(latest.changes(1)), second.slice(1).map((after, i) =>
+      ({ snapshotId: 2, kind: 'update', before: first[i + 1], after })));
+    assert.deepEqual(await (await latest.overwrite([...first, ...second])).read(), expected);
+    assert.deepEqual(await original.read(), first);
+  });
+
+  test(fileFormat + ' null sequence cannot revive a compacted delete in either sort order', async () => {
+    for (const order of ['ascending', 'descending']) {
+      const table = await createTable(new MemoryStorage(), { id: s.int(), rev: s.nullable(s.bigint()) },
+        { fileFormat, primaryKey: 'id', sequenceField: 'rev', options: { 'sequence.field.sort-order': order } });
+      const first = await table.upsert([{ id: 1, rev: 9n }]);
+      const deleted = await first.delete({ id: 1 });
+      const compacted = await deleted.compact();
+      const late = await compacted.upsert([{ id: 1, rev: null }]);
+      assert.equal(await late.get({ id: 1 }), undefined);
+      assert.deepEqual(await Array.fromAsync(late.changes(deleted.snapshotId)), []);
+      const current = await late.upsert([{ id: 1, rev: 9n }]);
+      assert.deepEqual(await current.read(), [{ id: 1, rev: 9n }]);
+    }
+  });
+}
+
 test('append delete rewrites only matching files and partition overwrite preserves the rest', async () => {
   const first = await (await create({ partitionBy: 'region' })).append([a, b, c]);
   const [file] = await first.plan({ where: { region: c.region } });

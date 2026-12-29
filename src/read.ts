@@ -1,12 +1,14 @@
-import { streamParquet, type RangeFile } from 'parquet-typescript';
+import type { RangeFile } from 'parquet-typescript';
 import { avroRows } from './avro.js';
-import { bucketFor, decodeRow, encodeRow } from './binary.js';
-import { check, requireSynchronous, supported, valid } from './errors.js';
-import { describe, type DataFile, type Entry } from './manifest.js';
+import { binaryFieldReader, bucketFor, keyReader, type KeyId } from './binary.js';
+import { check, PaimonError, requireSynchronous, supported, valid } from './errors.js';
+import { describe, type DataFile, type Entry, type FileMeta } from './manifest.js';
 import { schemaAt } from './metadata.js';
-import { bucketFields, keys, optionFields, select, type DataField, type Row, type TableSchema } from './schema.js';
+import { parquetRows } from './parquet.js';
+import { base, bucketFields, keys, optionFields, parameters, required, select,
+  type DataField, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
-import { compare, convertValue, copyValue, evolve, isColumnRecord, normalize, project } from './values.js';
+import { compare, convertValue, copyValue, isColumnRecord, normalize, rowConverter, rowProjector } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
 
 export type Predicate<R extends Row> = Partial<R> | ((row: R) => boolean);
@@ -16,7 +18,7 @@ export interface ReadOptions<R extends Row, K extends keyof R & string = keyof R
   limit?: number;
   signal?: AbortSignal;
 }
-interface Planned {
+export interface Planned {
   entry: Entry;
   file: DataFile;
   source: TableSchema;
@@ -45,42 +47,87 @@ function lookupBucket(source: TableSchema, equals: ReturnType<typeof equality>):
   return bucketFor(fields, row, Number(source.options.bucket));
 }
 
-function possible(schema: TableSchema, plan: Planned, equals: ReturnType<typeof equality>): boolean {
-  const { file, entry, source } = plan;
-  const metadata = entry._FILE;
+// A restored file can have intact rows and conflicting column statistics.
+// Keep the other columns available for pruning and read this one from data.
+function statisticsFor(fields: DataField[], file: FileMeta, keyed: boolean) {
+  const stats = keyed ? file._KEY_STATS : file._VALUE_STATS;
+  const counts = stats?._NULL_COUNTS;
+  if ((!keyed && file._VALUE_STATS_COLS) || counts?.length !== fields.length) return;
+  let min: ReturnType<typeof binaryFieldReader> | undefined;
+  let max: ReturnType<typeof binaryFieldReader> | undefined;
+  return (i: number) => {
+    const { type } = fields[i]!;
+    const nulls = counts[i];
+    if (nulls != null && (nulls < 0n || nulls > file._ROW_COUNT || (nulls > 0n && required(type)))) return;
+    try {
+      min ??= binaryFieldReader(fields, stats._MIN_VALUES);
+      max ??= binaryFieldReader(fields, stats._MAX_VALUES);
+      const lower = min(i);
+      const upper = max(i);
+      if (nulls === file._ROW_COUNT && (lower != null || upper != null)) return;
+      if (lower != null && upper != null && compare(type, lower, upper) > 0) return;
+      return { lower, upper, nulls };
+    } catch (error) {
+      // Optional statistics have their own BinaryRows. Required partition,
+      // key and record metadata are checked independently.
+      if (error instanceof PaimonError && error.code === 'CORRUPT_DATA') return;
+      throw error;
+    }
+  };
+}
+
+// Resolve predicate columns by ID once per source schema, across all its files.
+function fileFilter(schema: TableSchema, source: TableSchema, equals: ReturnType<typeof equality>) {
   const keyed = schema.primaryKeys.length > 0;
   const fields = keyed ? keys(source) : source.fields;
-  const stats = keyed ? metadata._KEY_STATS : metadata._VALUE_STATS;
-  let min: Row | undefined;
-  let max: Row | undefined;
-  for (const { field, value } of equals) {
-    if (Object.hasOwn(file.partition, field.name)) {
-      if (compare(field.type, file.partition[field.name], value)) return false;
-      continue;
+  // A non-key predicate must run after merging, or an older value can resurface.
+  const tests = equals.filter(({ field }) => !keyed || schema.primaryKeys.includes(field.name))
+    .map(({ field, value }) => ({ field, value, index: fields.findIndex(f => f.id === field.id) }));
+  const count = Number(source.options.bucket);
+  const bucket = count > 1 ? lookupBucket(source, equals) : null;
+  return ({ file, entry }: Planned) => {
+    // Each file carries its original bucket count. Fall back to statistics for mixed layouts.
+    if (bucket !== null && file.totalBuckets === count && file.bucket < count && bucket !== file.bucket) return false;
+    const metadata = entry._FILE;
+    let stats: ReturnType<typeof statisticsFor>;
+    let first: ReturnType<typeof binaryFieldReader> | undefined;
+    let last: ReturnType<typeof binaryFieldReader> | undefined;
+    for (const { field, value, index: i } of tests) {
+      if (Object.hasOwn(file.partition, field.name)) {
+        if (compare(field.type, file.partition[field.name], value)) return false;
+        continue;
+      }
+      if (i < 0) {
+        if (value !== null) return false;
+        continue;
+      }
+      stats ??= statisticsFor(fields, metadata, keyed);
+      const bounds = stats?.(i);
+      if (!bounds) continue;
+      if (value === null) {
+        if (bounds.nulls === 0n) return false;
+        continue;
+      }
+      if (bounds.nulls === metadata._ROW_COUNT) return false;
+      const old = fields[i]!;
+      const lower = convertValue(old.type, field.type, bounds.lower);
+      const upper = convertValue(old.type, field.type, bounds.upper);
+      if ((lower == null || compare(field.type, lower, value) <= 0) &&
+          (upper == null || compare(field.type, upper, value) >= 0)) continue;
+      if (keyed) {
+        // A missed tombstone can resurrect an older row. The first and last
+        // keys are actual rows, so each component must fit its own bounds.
+        first ??= binaryFieldReader(fields, metadata._MIN_KEY);
+        last ??= binaryFieldReader(fields, metadata._MAX_KEY);
+        const fits = (v: unknown) => v != null &&
+          (bounds.lower == null || compare(old.type, bounds.lower, v) <= 0) &&
+          (bounds.upper == null || compare(old.type, bounds.upper, v) >= 0);
+        if (!fits(first(i)) || !fits(last(i))) continue;
+      }
+      return false;
     }
-    // A non-key predicate must run after merging, or an older value can resurface.
-    if (keyed && !schema.primaryKeys.includes(field.name)) continue;
-    const i = fields.findIndex(f => f.id === field.id);
-    if (i < 0) {
-      if (value !== null) return false;
-      continue;
-    }
-    if (!stats || (!keyed && metadata._VALUE_STATS_COLS) || stats._NULL_COUNTS?.length !== fields.length) continue;
-    const nulls = stats._NULL_COUNTS[i];
-    if (value === null) {
-      if (nulls === 0n) return false;
-      continue;
-    }
-    if (nulls === metadata._ROW_COUNT) return false;
-    const old = fields[i]!;
-    min ??= decodeRow(fields, stats._MIN_VALUES);
-    max ??= decodeRow(fields, stats._MAX_VALUES);
-    const lower = convertValue(old.type, field.type, min[old.name]);
-    const upper = convertValue(old.type, field.type, max[old.name]);
-    if ((lower != null && compare(field.type, lower, value) > 0) ||
-        (upper != null && compare(field.type, upper, value) < 0)) return false;
-  }
-  return true;
+    return true;
+  };
 }
 
 export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R>) {
@@ -88,17 +135,20 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
   signal?.throwIfAborted();
   const columns = options.columns?.slice();
   check(limit === undefined || (Number.isSafeInteger(limit) && limit >= 0), 'Expected a nonnegative limit');
-  if (columns) select(schema.fields, columns);
+  const output = columns ? select(schema.fields, columns) : schema.fields;
   check(where === undefined || typeof where === 'function' || isColumnRecord(where),
     'Expected a plain filter object or function');
   const equals = equality(schema.fields, typeof where === 'function' ? undefined : where);
-  const buckets = new Map<TableSchema, number | null>();
+  const filters = new Map<TableSchema, ReturnType<typeof fileFilter>>();
   const needed = columns && typeof where !== 'function' ? new Set([
     ...columns, ...equals.map(e => e.field.name), ...schema.primaryKeys,
     ...optionFields(schema, 'sequence.field').map(f => f.name),
   ]) : undefined;
   return {
-    columns, limit, signal,
+    project: rowProjector(output, columns), limit, signal,
+    partitionOnly: typeof where !== 'function' && equals.every(({ field }) => schema.partitionKeys.includes(field.name)),
+    earlyFilters: schema.primaryKeys.length ? equals.filter(({ field }) => schema.primaryKeys.includes(field.name)
+      && !schema.partitionKeys.includes(field.name)) : equals,
     fields: needed ? schema.fields.filter(f => needed.has(f.name)) : schema.fields,
     test: (row: Row) => {
       if (typeof where === 'function') {
@@ -111,23 +161,18 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
     },
     possible: (p: Planned) => {
       if (!equals.length) return true;
-      // Each file carries its original bucket count. Fall back to statistics for mixed layouts.
-      const { file, source } = p;
-      if (file.totalBuckets > 1 && file.totalBuckets === Number(source.options.bucket) && file.bucket < file.totalBuckets) {
-        let bucket = buckets.get(source);
-        if (bucket === undefined) {
-          bucket = lookupBucket(source, equals);
-          buckets.set(source, bucket);
-        }
-        if (bucket !== null && bucket !== file.bucket) return false;
+      let filter = filters.get(p.source);
+      if (!filter) {
+        filter = fileFilter(schema, p.source, equals);
+        filters.set(p.source, filter);
       }
-      return possible(schema, p, equals);
+      return filter(p);
     },
   };
 }
 
-export async function planFiles(io: Storage, schema: TableSchema, entries: Entry[], filter: (p: Planned) => boolean) {
-  const schemas = new Map([[schema.id, schema]]);
+export async function planFiles(io: Storage, schema: TableSchema, entries: Entry[],
+  schemas = new Map([[schema.id, schema]])) {
   const plans: Planned[] = [];
   for (const entry of entries) {
     const file = describe(schema, entry);
@@ -136,8 +181,7 @@ export async function planFiles(io: Storage, schema: TableSchema, entries: Entry
       source = await schemaAt(io, file.schemaId);
       schemas.set(file.schemaId, source);
     }
-    const plan = { entry, file, source };
-    if (filter(plan)) plans.push(plan);
+    plans.push({ entry, file, source });
   }
   return plans;
 }
@@ -149,42 +193,90 @@ async function ranges(io: Storage, file: DataFile): Promise<RangeFile> {
   return { size: bytes.length, async read(start, len) { return bytes.subarray(start, start + len); } };
 }
 
-async function* physical(io: Storage, plan: Planned, fields: DataField[], signal?: AbortSignal) {
+type EarlyFilters = ReturnType<typeof equality>;
+
+async function* physical(io: Storage, plan: Planned, fields: DataField[], signal?: AbortSignal,
+  earlyFilters?: EarlyFilters) {
   signal?.throwIfAborted();
   const { source, file } = plan;
   const keyed = source.primaryKeys.length > 0;
   const avro = file.path.endsWith('.avro');
   supported(avro || file.path.endsWith('.parquet'), 'Unsupported data file ' + file.path);
-  const selected = source.fields.filter(f => fields.some(t => t.id === f.id));
+  const ids = new Set(fields.map(f => f.id));
+  const selected = source.fields.filter(f => ids.has(f.id));
   const columns = selected.map(f => f.name);
   if (keyed) columns.push('_SEQUENCE_NUMBER', '_VALUE_KIND');
   const thin = keyed && source.options['data-file.thin-mode'] === 'true';
-  if (!columns.length) columns.push(source.fields[0]!.name);
+  const thinKeys = thin ? keys(source) : [];
+  const convert = rowConverter(source.fields, fields);
+  // Append scans can test all scalar equalities. Keyed scans can only test
+  // stable keys before version selection. Widened values and physical INT96
+  // bytes need conversion before comparison.
+  const early = earlyFilters?.flatMap(({ field, value }) => {
+    const old = source.fields.find(o => o.id === field.id);
+    if (base(field.type).startsWith('TIMESTAMP(') && parameters(field.type)[0]! > 6) return [];
+    return old?.type === field.type ? [{ field: old, value }] : [];
+  });
   let seen = 0;
   const input = await ranges(io, file);
   const rows: AsyncIterable<Row> = avro ? avroRows(input, selected, signal)
-    : streamParquet(input, { ...(!thin && { columns }), ...(signal && { signal }) });
+    : await parquetRows(input, source, selected, columns, thin, signal);
   for await (const data of rows) {
     seen++;
     if (thin) {
-      for (const f of keys(source)) data[f.name] ??= data['_KEY_' + f.name];
+      for (const f of thinKeys) data[f.name] ??= data['_KEY_' + f.name];
       for (const f of source.partitionKeys) data[f] ??= file.partition[f];
     }
     const sequence = keyed ? data._SEQUENCE_NUMBER : 0n;
     const kind = keyed ? data._VALUE_KIND : 0;
     valid(typeof sequence === 'bigint' && typeof kind === 'number' && [0, 1, 2, 3].includes(kind),
       'Invalid primary-key metadata in ' + file.path);
-    yield { row: evolve(source.fields, fields, data), sequence, kind };
+    if (early?.length && early.some(({ field, value }) =>
+      data[field.name] != null && compare(field.type, data[field.name], value) !== 0)) continue;
+    yield { row: convert(data), sequence, kind };
   }
   valid(seen === file.rowCount, 'Unexpected row count in ' + file.path);
 }
 
-export async function* merged(io: Storage, schema: TableSchema, plans: Planned[], fields: DataField[], signal?: AbortSignal) {
+// Nanoseconds have a narrower date range than microseconds. Check the live
+// files before publishing a schema that would make an existing value unreadable.
+export async function checkTimestampRange(io: Storage, before: TableSchema, after: TableSchema,
+  plans: () => Promise<Planned[]>) {
+  const widened = after.fields.filter(f => {
+    if (!base(f.type).startsWith('TIMESTAMP(') || parameters(f.type)[0]! <= 6) return false;
+    const old = before.fields.find(o => o.id === f.id);
+    return old && parameters(old.type)[0]! <= 6;
+  });
+  if (!widened.length) return;
+  for (const plan of await plans()) {
+    const fields = plan.source.fields;
+    const meta = plan.entry._FILE;
+    const stats = statisticsFor(fields, meta, false);
+    const scan: DataField[] = [];
+    for (const field of widened) {
+      const i = fields.findIndex(f => f.id === field.id);
+      if (i < 0) continue;
+      const bounds = stats?.(i);
+      if (bounds?.nulls === meta._ROW_COUNT) continue;
+      if (bounds?.lower != null && bounds.upper != null) {
+        convertValue(fields[i]!.type, field.type, bounds.lower, field.name);
+        convertValue(fields[i]!.type, field.type, bounds.upper, field.name);
+        continue;
+      }
+      scan.push(field);
+    }
+    // A Java table can store partial statistics. Project only unchecked fields.
+    if (scan.length) for await (const _ of physical(io, plan, scan)) { /* conversion checks the range */ }
+  }
+}
+
+export async function* merged(io: Storage, schema: TableSchema, plans: Planned[], fields: DataField[],
+  signal?: AbortSignal, earlyFilters?: EarlyFilters) {
   if (!schema.primaryKeys.length) {
-    for (const plan of plans) yield* physical(io, plan, fields, signal);
+    for (const plan of plans) yield* physical(io, plan, fields, signal, earlyFilters);
     return;
   }
-  const key = keys(schema);
+  const keyOf = keyReader(keys(schema));
   const wins = newer(schema);
   const groups = new Map<string, Planned[]>();
   for (const plan of plans) {
@@ -194,10 +286,10 @@ export async function* merged(io: Storage, schema: TableSchema, plans: Planned[]
     groups.set(id, group);
   }
   for (const group of groups.values()) {
-    const latest = new Map<string, VersionedRow>();
+    const latest = new Map<KeyId, VersionedRow>();
     for (const plan of group) {
-      for await (const current of physical(io, plan, fields, signal)) {
-        const id = encodeRow(key, current.row).toString('base64');
+      for await (const current of physical(io, plan, fields, signal, earlyFilters)) {
+        const id = keyOf(current.row);
         const previous = latest.get(id);
         if (!previous || wins(current, previous)) latest.set(id, current);
       }
@@ -207,18 +299,17 @@ export async function* merged(io: Storage, schema: TableSchema, plans: Planned[]
 }
 
 export async function* scan<R extends Row, K extends keyof R & string>(
-  io: Storage, schema: TableSchema, entries: Entry[], q: ReturnType<typeof query<R>>,
+  io: Storage, schema: TableSchema, plans: Planned[], q: ReturnType<typeof query<R>>,
 ): AsyncGenerator<Pick<R, K>> {
-  const { columns, limit, signal } = q;
+  const { project, limit, signal } = q;
   signal?.throwIfAborted();
   if (limit === 0) return;
-  const plans = await planFiles(io, schema, entries, q.possible);
   let count = 0;
-  for await (const { row, kind } of merged(io, schema, plans, q.fields, signal)) {
+  for await (const { row, kind } of merged(io, schema, plans.filter(q.possible), q.fields, signal, q.earlyFilters)) {
     signal?.throwIfAborted();
     if (kind % 2 || !q.test(row)) continue;
     signal?.throwIfAborted();
-    yield (columns ? project(row, columns) : row) as Pick<R, K>;
+    yield project(row) as Pick<R, K>;
     if (++count === limit) return;
   }
 }

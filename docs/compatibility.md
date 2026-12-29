@@ -9,7 +9,7 @@ The implementation follows the [Apache Paimon storage specification](https://pai
 | Data | Parquet or Avro, Zstandard output, full rows and thin primary-key rows |
 | Append | Bucketless layout and fixed buckets with explicit bucket keys |
 | Primary keys | Fixed buckets, default hash, deduplication, sequence fields, updates and tombstones |
-| Evolution | Stable field IDs, nullable additions, top-level rename, move, drop and numeric widening |
+| Evolution | Stable field IDs, nullable additions, top-level rename, move, drop, numeric widening and higher timestamp precision |
 | Storage | Local files, in-memory objects and S3-compatible stores with conditional creation |
 
 The native writer targets main-branch, snapshot-managed tables with full-row data, default bucketing and `changelog-producer=none`. Use the Java engine for dynamic-bucket writes, other merge engines, index maintenance, deletion vectors, row tracking, data evolution, external files, and ORC. These workflows have additional physical metadata and commit requirements.
@@ -28,6 +28,10 @@ The reference program creates a fresh warehouse for each run. For both Java 1.4.
 4. Java appends to that table and TypeScript reopens it and checks the rows.
 5. Additional tables exchange decimals, timestamps, dates, bytes, nested records and arrays with nullable elements.
 6. TypeScript looks up composite bucket keys in Java-written files. The checks cover key order, nullable strings, signed zeros and the distinction between finite values and `NaN`.
+7. Java increases the precision of top-level and nested Parquet timestamps and renames a nested field. Both readers verify the values across compaction, including times before the epoch and the boundaries of signed nanoseconds.
+8. Both readers select the same rows for descending nullable sequence fields before and after compaction.
+
+Floating-point sequence fields follow Java 2.1.1 ordering, where `-0` sorts below `+0`. Java 1.4.2 treats those two values as a tie. For consistent results across releases, use a single sign for zero in sequence fields.
 
 The 2.1.1 suite also exercises thin primary-key Parquet files. The S3 suite runs the AWS SDK against an in-process HTTP server that implements the operations used by the adapter.
 

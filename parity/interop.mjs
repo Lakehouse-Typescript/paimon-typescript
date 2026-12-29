@@ -61,6 +61,21 @@ async function verify(version) {
       const java = (mode, path) => execFileSync(bin('java'), ['-Xmx512m', '-XX:ActiveProcessorCount=2',
         '-cp', cp, 'Interop', mode, path, kind, format, ...(thin ? ['thin'] : [])], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
         .split('\n').filter(x => x.startsWith('ROW ')).map(x => x.slice(4)).sort();
+      if (keyed && !thin) {
+        const path = join(root, label + '-descending');
+        const ordered = await createTable(path, {
+          id: s.int(), region: s.string(), label: s.nullable(s.string()), amount: s.nullable(s.bigint()),
+        }, { primaryKey: 'id', fileFormat: format, sequenceField: ['amount', 'label'],
+          options: { 'sequence.field.sort-order': 'descending' } });
+        const first = await ordered.upsert([rows[0], { ...rows[1], label: null }, { ...rows[2], amount: null }]);
+        const latest = await first.upsert([{ ...revised, amount: null }, rows[1], rows[2]]);
+        const expected = java('read', path);
+        assert.deepEqual(expected, strings(rows));
+        assert.deepEqual(strings(await latest.read()), expected);
+        await latest.compact();
+        assert.deepEqual(java('read', path), expected);
+        console.log('Passed Java ' + version + ' ' + format + ' descending nullable sequences');
+      }
       if (label === 'parquet-keyed' || label === 'avro-append') {
         const path = join(root, label + '-buckets');
         const composite = await createTable(path, {
@@ -72,6 +87,67 @@ async function verify(version) {
         console.log('Passed Java ' + version + ' ' + label + ' composite bucket lookup');
       }
       if (!keyed) {
+        if (format === 'parquet') {
+          const timesPath = join(root, 'precision');
+          const initial = await createTable(timesPath, {
+            id: s.int(), event: s.nullable(s.timestamp(6)),
+            details: s.row({ original: s.nullable(s.timestamp(6)), label: s.string() }),
+          });
+          await initial.append([{ id: 1, event: 1234567n, details: { original: -1234567n, label: 'ts' } }]);
+          const expected = ['1|1234567000|-1234567000', '2|2022123456|-2021012346'];
+          assert.deepEqual(java('widen-time', timesPath), expected);
+          const next = await initial.refresh();
+          const rows = [
+            { id: 1, event: 1234567000n, details: { renamed: -1234567000n, label: 'ts' } },
+            { id: 2, event: 2022123456n, details: { renamed: -2021012346n, label: 'java' } },
+          ];
+          assert.deepEqual((await next.read()).sort((a, b) => a.id - b.id), rows);
+          for (const { event, details } of rows) {
+            assert.deepEqual(await next.read({ where: { event }, columns: ['details'] }), [{ details }]);
+          }
+          await next.compact();
+          assert.deepEqual(java('read-time', timesPath), expected);
+          const boundaries = join(root, 'boundaries');
+          const range = await createTable(boundaries, {
+            event: s.timestamp(7), instant: s.timestampLtz(8), fine: s.timestamp(9),
+          });
+          const cases = [-9223372036854775808n, -86400000000001n, -1n, 0n, 1n, 86400000000001n, 9223372036854775807n]
+            .map(fine => ({ event: fine / 100n * 100n, instant: fine / 10n * 10n, fine }));
+          const written = await range.append(cases);
+          assert.deepEqual(await written.read(), cases);
+          assert.deepEqual(java('read-boundaries', boundaries),
+            cases.map(({ event, instant, fine }) => [event, instant, fine].join('|')).sort());
+          console.log('Passed Java ' + version + ' nested timestamp widening and nanosecond compaction');
+        }
+        const defaultPath = join(root, format + '-defaults');
+        const defaults = await createTable(defaultPath, {
+          id: s.int(), region: s.string(), label: s.nullable(s.string()),
+        }, { fileFormat: format, bucket: 11, bucketKey: ['label', 'id'] });
+        await defaults.append([{ id: 1, region: 'eu', label: null }]);
+        const expectedDefaults = ['1|eu|null|null', '2|eu|java|9007199254740993'];
+        assert.deepEqual(java('defaults', defaultPath), expectedDefaults);
+        const evolved = await defaults.refresh();
+        const extra = await evolved.append([{ id: 3, region: 'eu' }, { id: 4, region: 'eu', label: null, amount: null }]);
+        expectedDefaults.push('3|eu|java|9007199254740993', '4|eu|java|9007199254740993');
+        assert.deepEqual(strings(await extra.read()), expectedDefaults);
+        assert.deepEqual(java('read', defaultPath), expectedDefaults);
+        for (const id of [2, 3, 4]) {
+          assert.deepEqual(await extra.read({ where: { label: 'java', id }, columns: ['amount'] }), [{ amount: 9007199254740993n }]);
+        }
+        console.log('Passed Java ' + version + ' ' + format + ' schema defaults in both directions');
+
+        const decimalPath = join(root, format + '-decimal-defaults');
+        const decimal = s.nullable(s.decimal(5, 2));
+        const decimals = await createTable(decimalPath, {
+          id: s.int(), amount: decimal, rounded: decimal, boundary: decimal,
+        }, { fileFormat: format });
+        assert.deepEqual(java('decimal-defaults', decimalPath), ['1|null|null|999.99']);
+        const updated = await (await decimals.refresh()).append([{ id: 2 }]);
+        const expectedDecimals = [1, 2].map(id => ({ id, amount: null, rounded: null, boundary: '999.99' }));
+        assert.deepEqual((await updated.read()).sort((a, b) => a.id - b.id), expectedDecimals);
+        assert.deepEqual(java('read-decimals', decimalPath), ['1|null|null|999.99', '2|null|null|999.99']);
+        console.log('Passed Java ' + version + ' ' + format + ' decimal default overflow in both directions');
+
         const floatsPath = join(root, format + '-floats');
         const floats = await createTable(floatsPath, {
           id: s.int(), code: s.nullable(s.string()), f: s.float(), d: s.double(),
@@ -87,6 +163,11 @@ async function verify(version) {
         assert.deepEqual(await ids({ code: '東京/abc', f: 123.456, d: 456.789 }), [2]);
         assert.deepEqual(await ids({ code: null, f: 23.56, d: 42.75 }), [3]);
         assert.deepEqual(await ids({ code: 'a', f: 0, d: 0 }), [6]);
+        const sorted = async t => (await t.read()).sort((a, b) => a.id - b.id);
+        const compacted = await written.compact();
+        assert.deepEqual(await sorted(compacted), await sorted(written));
+        const revised = await compacted.update({ id: 4 }, { code: 'updated' });
+        assert.deepEqual((await sorted(revised))[4], { id: 4, code: 'updated', f: NaN, d: 0 });
         console.log('Passed Java ' + version + ' ' + format + ' floating-point bucket lookups');
 
         const path = join(root, format + '-types');
@@ -113,6 +194,12 @@ async function verify(version) {
       assert.deepEqual(java('create', fromJava), strings(expected));
       let t = await openTable(fromJava);
       assert.deepEqual(strings(await t.read()), strings(expected));
+      for (const region of ['eu', '東京/abc', null, 'absent']) {
+        assert.equal(await t.count({ region }), expected.filter(row => row.region === region).length);
+      }
+      if (thin) {
+        assert.deepEqual(await t.read({ columns: ['label'], where: { region: 'eu' } }), [{ label: 'revised' }]);
+      }
       if (keyed) {
         assert.deepEqual(await t.get({ region: 'eu', id: 1 }), revised);
         assert.equal(await t.get({ region: 'eu', id: 2 }), undefined);
@@ -130,7 +217,9 @@ async function verify(version) {
         t = await t.upsert([revised]);
         t = await t.delete({ id: 2 });
       } else t = await t.append([more]);
-      assert.deepEqual(java('read', path), strings(expected));
+      assert.deepEqual(java('tag', path), strings(expected));
+      const tagged = await t.at('native');
+      assert.deepEqual(await Array.fromAsync(tagged.changes()), await Array.fromAsync((await t.at(1)).changes()));
       t = await t.compact();
       assert.deepEqual(java('append', path), strings(extended));
       t = await t.refresh();

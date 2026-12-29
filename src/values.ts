@@ -1,5 +1,6 @@
 import { decodeAvroDecimal, encodeAvroDecimal } from 'avro-type';
-import { check, PaimonError, requireSynchronous, valid } from './errors.js';
+import { defaultInput } from './defaults.js';
+import { check, PaimonError, requireSynchronous, supported, valid } from './errors.js';
 import { base, parameters, required, type DataField, type DataType, type Row } from './schema.js';
 
 // A Map would look like an empty filter or a row with every column omitted.
@@ -67,16 +68,31 @@ export function uniqueMap<T>(entries: Iterable<T>, keyOf: (entry: T) => unknown,
   return result;
 }
 
+const defaults = new WeakMap<DataField, unknown>();
+
 export function normalizeRow(fields: DataField[], row: Row, path = ''): Row {
   if (!isColumnRecord(row)) {
     requireSynchronous(row, 'Row at ' + (path || 'root'));
     throw new PaimonError('INVALID_ARGUMENT', 'Expected a plain row at ' + (path || 'root'));
   }
-  for (const name of Object.keys(row)) {
-    check(fields.some(f => f.name === name), 'Unknown column ' + path + name);
+  // Common inputs follow schema order. Reordered and sparse rows only need
+  // one name lookup per input field, even on very wide schemas.
+  let names: Set<string> | undefined;
+  const columns = Object.keys(row);
+  for (let i = 0; i < columns.length; i++) {
+    const name = columns[i]!;
+    if (fields[i]?.name === name) continue;
+    names ??= new Set(fields.map(f => f.name));
+    check(names.has(name), 'Unknown column ' + path + name);
   }
-  return Object.fromEntries(fields.map(f =>
-    [f.name, normalize(f.type, Object.hasOwn(row, f.name) ? row[f.name] : null, path + f.name)]));
+  return Object.fromEntries(fields.map(f => {
+    const value = Object.hasOwn(row, f.name) ? row[f.name] : null;
+    if (!path && value == null && f.defaultValue != null) {
+      if (!defaults.has(f)) defaults.set(f, normalize(f.type, defaultInput(f), f.name));
+      return [f.name, defaults.get(f)];
+    }
+    return [f.name, normalize(f.type, value, path + f.name)];
+  }));
 }
 
 export function normalize(type: DataType, v: unknown, name: string): unknown {
@@ -151,39 +167,114 @@ export function compare(type: DataType, a: unknown, b: unknown): number {
   return a! < b! ? -1 : a! > b! ? 1 : 0;
 }
 
-export function compareRows(fields: DataField[], a: Row, b: Row): number {
+export function compareRows(fields: DataField[], a: Row, b: Row, descending = false): number {
   for (const f of fields) {
-    const cmp = compare(f.type, a[f.name], b[f.name]);
-    if (cmp) return cmp;
+    const left = a[f.name], right = b[f.name];
+    const cmp = compare(f.type, left, right);
+    // Paimon ranks a null sequence below a present value in either direction.
+    if (cmp) return descending && left != null && right != null ? -cmp : cmp;
   }
   return 0;
 }
 
-export function project(row: Row, names: readonly string[]): Row {
-  return Object.fromEntries(names.map(name => [name, row[name]]));
+function hasBinary(type: DataType): boolean {
+  if (typeof type === 'string') return base(type) === 'BYTES' || base(type).includes('BINARY');
+  if (type.fields) return type.fields.some(field => hasBinary(field.type));
+  if (type.element) return hasBinary(type.element);
+  return hasBinary(type.key!) || hasBinary(type.value!);
+}
+
+// Parquet dictionaries can share one byte array across many rows. Detach
+// only the projected values of winning rows that pass the final predicate.
+export function rowProjector(fields: DataField[], columns?: readonly string[]) {
+  const binary = fields.filter(f => hasBinary(f.type));
+  return (row: Row): Row => {
+    const result = columns ? Object.fromEntries(columns.map(name => [name, row[name]])) : row;
+    for (const { name } of binary) result[name] = copyValue(result[name]);
+    return result;
+  };
+}
+
+type Converter = (value: unknown) => unknown;
+
+// Java preserves the instant across precision changes. Our public unit
+// switches from microseconds to nanoseconds between precisions 6 and 7.
+function timestampConverter(from: DataType, to: DataType, name: string): Converter {
+  const source = parameters(from)[0]!;
+  const target = parameters(to)[0]!;
+  const unit = target > 6 ? 9 : 6;
+  const step = 10n ** BigInt(unit - target);
+  return value => {
+    if (value == null) return null;
+    if (value instanceof Uint8Array) {
+      // Paimon's INT96 writer uses a signed remainder for pre-epoch times.
+      valid(source > 6 && value.byteLength === 12, 'Invalid INT96 timestamp for ' + name);
+      const bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      const days = BigInt(bytes.readInt32LE(8) - 2440588);
+      const time = bytes.readBigInt64LE();
+      valid(time > -86400000000000n && time < 86400000000000n, 'Invalid INT96 time for ' + name);
+      value = days * 86400000000000n + time;
+    }
+    valid(typeof value === 'bigint', 'Invalid timestamp for ' + name);
+    if (source > 6 && target <= 6) {
+      supported(value % 1000n === 0n, 'Timestamp loses precision for ' + name);
+      value /= 1000n;
+    } else if (source <= 6 && target > 6) value *= 1000n;
+    supported(BigInt.asIntN(64, value) === value, 'Timestamp outside signed 64-bit range for ' + name);
+    supported(value % step === 0n, 'Timestamp loses precision for ' + name);
+    return value;
+  };
 }
 
 export function convertValue(from: DataType, to: DataType, v: unknown, name = 'evolved column'): unknown {
   if (v == null) return null;
-  if (typeof from === 'object' && typeof to === 'object') {
-    if (from.fields && to.fields) return evolve(from.fields, to.fields, v as Row, name + '.');
-    if (from.element && to.element) return (v as unknown[]).map(x => convertValue(from.element!, to.element!, x, name + '[]'));
-    if (from.key && to.key) return uniqueMap(v as Map<unknown, unknown>,
-      ([k]) => convertValue(from.key!, to.key!, k, name + '.key'),
-      ([, val]) => convertValue(from.value!, to.value!, val, name + '.value'), name, 'CORRUPT_DATA');
-  }
   if (base(from) === base(to)) return v;
+  if (base(from).startsWith('TIMESTAMP(') && base(to).startsWith('TIMESTAMP(')) {
+    return timestampConverter(from, to, name)(v);
+  }
   if (base(to) === 'BIGINT' && typeof v === 'number') return BigInt(v);
   if (base(to) === 'DOUBLE') return Number(v);
   if (base(to) === 'FLOAT') return Math.fround(Number(v));
   return normalize(to, v, name);
 }
 
-export function evolve(source: DataField[], target: DataField[], row: Row, path = ''): Row {
-  return Object.fromEntries(target.map(f => {
-    const old = source.find(o => o.id === f.id);
-    const value = old ? convertValue(old.type, f.type, row[old.name], path + f.name) : null;
-    valid(value != null || !required(f.type), 'Missing required column ' + f.name);
-    return [f.name, value];
+function converter(from: DataType, to: DataType, name: string): Converter {
+  if (typeof from === 'object' && typeof to === 'object') {
+    if (from.fields && to.fields) {
+      const row = rowConverter(from.fields, to.fields, name + '.');
+      return v => v == null ? null : row(v as Row);
+    }
+    if (from.element && to.element) {
+      const element = converter(from.element, to.element, name + '[]');
+      return v => v == null ? null : (v as unknown[]).map(element);
+    }
+    if (from.key && to.key) {
+      const key = converter(from.key, to.key, name + '.key');
+      const value = converter(from.value!, to.value!, name + '.value');
+      return v => v == null ? null : uniqueMap(v as Map<unknown, unknown>,
+        ([k]) => key(k), ([, val]) => value(val), name, 'CORRUPT_DATA');
+    }
+  }
+  if (typeof from === 'string' && base(from).startsWith('TIMESTAMP(') && base(to).startsWith('TIMESTAMP(')
+      && (from !== to || parameters(from)[0]! > 6)) return timestampConverter(from, to, name);
+  if (from === to && hasBinary(from)) {
+    // Keep the same value type for comparisons across Avro and Parquet files.
+    return v => Buffer.isBuffer(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : v ?? null;
+  }
+  return from === to ? v => v ?? null : v => convertValue(from, to, v, name);
+}
+
+// Resolve field IDs and conversions once per file, including nested rows.
+export function rowConverter(source: DataField[], target: DataField[], path = ''): (row: Row) => Row {
+  const byId = new Map(source.map(f => [f.id, f]));
+  const fields = target.map(field => {
+    const old = byId.get(field.id);
+    const convert = old && converter(old.type, field.type, path + field.name);
+    return { old, field, convert, mandatory: required(field.type) };
+  });
+  return row => Object.fromEntries(fields.map(({ old, field, convert, mandatory }) => {
+    const value = old && convert ? convert(row[old.name]) : null;
+    if (mandatory && value == null) valid(false, 'Missing required column ' + path + field.name);
+    return [field.name, value];
   }));
 }

@@ -6,7 +6,7 @@ import { decodeRow, stats, type Stats } from './binary.js';
 import { integer, supported, valid } from './errors.js';
 import type { Snapshot } from './metadata.js';
 import { base, select, type Row, type TableSchema } from './schema.js';
-import { component, createFile, type Storage } from './storage.js';
+import { component, type Storage } from './storage.js';
 
 export interface FileMeta {
   _FILE_NAME: string;
@@ -55,6 +55,7 @@ interface Manifest {
   _TOTAL_BUCKETS?: number | null;
 }
 export interface Inventory { files: Entry[]; manifests: Manifest[] }
+export type StageFile = (path: string, bytes: Uint8Array) => Promise<void>;
 
 export async function records<T extends { _VERSION: number }>(io: Storage, name: string, size?: number): Promise<T[]> {
   const bytes = await io.read('manifest/' + component(name));
@@ -75,10 +76,15 @@ export async function inventory(io: Storage, snap?: Snapshot): Promise<Inventory
     records<Manifest>(io, snap.baseManifestList, snap.baseManifestListSize),
     records<Manifest>(io, snap.deltaManifestList, snap.deltaManifestListSize),
   ]);
-  const manifests = lists.flat();
   const live = new Map<string, Entry>();
-  for await (const e of readEntries(io, manifests)) applyEntry(live, e);
-  return { files: [...live.values()], manifests };
+  for await (const e of readEntries(io, lists[0])) applyEntry(live, e);
+  for await (const e of readEntries(io, lists[1], snap)) applyEntry(live, e);
+  const files = [...live.values()];
+  if (snap.totalRecordCount != null) {
+    const total = files.reduce((n, e) => n + e._FILE._ROW_COUNT, 0n);
+    valid(total === BigInt(snap.totalRecordCount), 'Record count mismatch in snapshot ' + snap.id);
+  }
+  return { files, manifests: lists.flat() };
 }
 
 export function applyEntry(live: Map<string, Entry>, e: Entry) {
@@ -92,24 +98,31 @@ export function applyEntry(live: Map<string, Entry>, e: Entry) {
 
 export async function deltaEntries(io: Storage, snap: Snapshot) {
   const manifests = await records<Manifest>(io, snap.deltaManifestList, snap.deltaManifestListSize);
-  return Array.fromAsync(readEntries(io, manifests));
+  return Array.fromAsync(readEntries(io, manifests, snap));
 }
 
-async function* readEntries(io: Storage, manifests: Manifest[]) {
+async function* readEntries(io: Storage, manifests: Manifest[], delta?: Snapshot) {
+  let count = 0n;
   for (const manifest of manifests) {
     const entries = await records<Entry>(io, manifest._FILE_NAME, Number(manifest._FILE_SIZE));
-    valid(BigInt(entries.length) === manifest._NUM_ADDED_FILES + manifest._NUM_DELETED_FILES,
-      'Manifest count mismatch in ' + manifest._FILE_NAME);
+    let added = 0;
     for (const e of entries) {
       valid(e._FILE && e._PARTITION instanceof Uint8Array && (e._KIND === 0 || e._KIND === 1), 'Invalid manifest entry');
       component(e._FILE._FILE_NAME);
       integer(e._BUCKET, 'bucket');
       integer(Number(e._FILE._SCHEMA_ID), 'file schema id');
       integer(Number(e._FILE._FILE_SIZE), 'data file size');
+      valid(typeof e._FILE._ROW_COUNT === 'bigint', 'Invalid data file row count');
       integer(Number(e._FILE._ROW_COUNT), 'row count');
+      if (e._KIND === 0) added++;
+      if (delta) count += e._KIND === 0 ? e._FILE._ROW_COUNT : -e._FILE._ROW_COUNT;
       yield e;
     }
+    valid(BigInt(added) === manifest._NUM_ADDED_FILES && BigInt(entries.length - added) === manifest._NUM_DELETED_FILES,
+      'Manifest count mismatch in ' + manifest._FILE_NAME);
   }
+  if (delta?.deltaRecordCount != null)
+    valid(count === BigInt(delta.deltaRecordCount), 'Delta record count mismatch in snapshot ' + delta.id);
 }
 
 export function partitionOf(schema: TableSchema, entry: Entry): Row {
@@ -162,11 +175,11 @@ export function describe(schema: TableSchema, e: Entry): DataFile {
   };
 }
 
-async function writeManifest(io: Storage, schema: TableSchema, entries: Entry[]): Promise<Manifest[]> {
+async function writeManifest(stage: StageFile, schema: TableSchema, entries: Entry[]): Promise<Manifest[]> {
   if (!entries.length) return [];
   const bytes = writeAvro(entrySchema, entries, { codec: 'zstandard' });
   const name = 'manifest-' + randomUUID() + '-0';
-  await createFile(io, 'manifest/' + name, bytes);
+  await stage('manifest/' + name, bytes);
   const added = entries.filter(e => !e._KIND).length;
   const buckets = entries.map(e => e._BUCKET);
   const levels = entries.map(e => e._FILE._LEVEL);
@@ -182,16 +195,19 @@ async function writeManifest(io: Storage, schema: TableSchema, entries: Entry[])
   }];
 }
 
-export async function writeLists(io: Storage, schema: TableSchema, previous: Inventory, changes: Entry[]) {
-  const base = previous.manifests.length >= 32 ? await writeManifest(io, schema, previous.files) : previous.manifests;
-  const delta = await writeManifest(io, schema, changes);
+export async function writeLists(stage: StageFile, schema: TableSchema, previous: Inventory, changes: Entry[]) {
+  const base = previous.manifests.length >= 32 ? await writeManifest(stage, schema, previous.files) : previous.manifests;
+  const delta = await writeManifest(stage, schema, changes);
   const prefix = 'manifest-list-' + randomUUID();
   async function writeList(id: number, files: Manifest[]) {
     const bytes = writeAvro(listSchema, files, { codec: 'zstandard' });
-    await createFile(io, 'manifest/' + prefix + '-' + id, bytes);
+    await stage('manifest/' + prefix + '-' + id, bytes);
     return bytes.length;
   }
-  const [baseManifestListSize, deltaManifestListSize] = await Promise.all([writeList(0, base), writeList(1, delta)]);
+  // Finish both creates before a failed write starts removing its files.
+  const [left, right] = await Promise.allSettled([writeList(0, base), writeList(1, delta)]);
+  if (left.status === 'rejected') throw left.reason;
+  if (right.status === 'rejected') throw right.reason;
   return { baseManifestList: prefix + '-0', deltaManifestList: prefix + '-1',
-    baseManifestListSize, deltaManifestListSize };
+    baseManifestListSize: left.value, deltaManifestListSize: right.value };
 }
