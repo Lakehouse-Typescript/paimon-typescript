@@ -55,6 +55,28 @@ for (const fileFormat of ['parquet', 'avro']) test(fileFormat + ' nested rows, m
   assert.deepEqual((await table.refresh()).schema, table.schema);
 });
 
+test('Avro keeps distinct records when nested paths flatten to the same name', async () => {
+  const shape = {
+    a_b: s.row({ y: s.string() }),
+    a: s.row({ b: s.row({ x: s.int() }) }),
+    a_b_key: s.array(s.row({ x: s.int() })),
+    a_b_value: s.map(s.string(), s.row({ x: s.string() })),
+    a_b_c: s.map(s.int(), s.row({ label: s.string() })),
+    a_b_c_value: s.row({ active: s.boolean() }),
+  };
+  const row = {
+    a_b: { y: 'outer' }, a: { b: { x: 7 } },
+    a_b_key: [{ x: 8 }], a_b_value: new Map([['k', { x: 'v' }]]),
+    a_b_c: new Map([[3, { label: 'inner' }]]), a_b_c_value: { active: true },
+  };
+  for (const fields of [shape, Object.fromEntries(Object.entries(shape).reverse())]) {
+    const table = await createTable(new MemoryStorage(), fields, { fileFormat: 'avro' });
+    const written = await table.append([row]);
+    assert.deepEqual(await (await written.refresh()).read(), [row]);
+    assert.deepEqual(await (await written.compact()).read(), [row]);
+  }
+});
+
 test('floating-point comparisons preserve Java ordering for values read from external files', () => {
   const values = [null, -Infinity, -1, -0, 0, 1, Infinity, NaN];
   for (const type of ['FLOAT', 'DOUBLE']) {

@@ -7,13 +7,25 @@ import { bucketPath, writeLists, type Entry, type Inventory } from './manifest.j
 import { ids, json, snapshotAt, type Snapshot } from './metadata.js';
 import { bucketFields, keys, optionFields, parquetField, select, validateSchema, type DataField, type Row, type TableSchema } from './schema.js';
 import { component, createFile, type Storage } from './storage.js';
-import { compareRows } from './values.js';
+import { compareRows, isColumnRecord } from './values.js';
 
 export interface WriteOptions {
   properties?: Record<string, string>;
   maxRowsPerFile?: number;
   signal?: AbortSignal;
 }
+
+// A checkpoint belongs to the submitted batch. Only its cancellation signal stays live.
+export function captureWriteOptions({ signal, maxRowsPerFile = 100000, properties }: WriteOptions) {
+  signal?.throwIfAborted();
+  check(Number.isSafeInteger(maxRowsPerFile) && maxRowsPerFile > 0, 'maxRowsPerFile must be a positive integer');
+  check(properties === undefined || isColumnRecord(properties), 'Expected string properties');
+  const metadata = properties && { ...properties };
+  check(!metadata || Object.values(metadata).every(x => typeof x === 'string'), 'Expected string properties');
+  return { signal, maxRowsPerFile, properties: metadata };
+}
+export type CapturedWriteOptions = ReturnType<typeof captureWriteOptions>;
+
 export interface Mutation { row: Row; kind: number }
 export type Removal = Entry[] | 'all' | 'partitions';
 export interface VersionedRow extends Mutation { sequence: bigint }
@@ -130,13 +142,11 @@ export async function assertCurrent(io: Storage, schema: TableSchema, snap?: Sna
 
 export async function commit(
   io: Storage, schema: TableSchema, snap: Snapshot | undefined, previous: Inventory,
-  mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: WriteOptions,
+  mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: CapturedWriteOptions,
 ): Promise<Snapshot | undefined> {
   validateSchema(schema, true);
   supported(!snap?.indexManifest, 'Writing a table with an index manifest requires index maintenance');
-  const cap = options.maxRowsPerFile ?? 100000;
-  check(Number.isSafeInteger(cap) && cap > 0, 'maxRowsPerFile must be a positive integer');
-  check(!options.properties || Object.values(options.properties).every(x => typeof x === 'string'), 'Expected string properties');
+  const cap = options.maxRowsPerFile;
   options.signal?.throwIfAborted();
   await assertCurrent(io, schema, snap);
   if (remove === 'all') remove = previous.files;
@@ -164,7 +174,7 @@ export async function commit(
     commitUser: randomUUID(), commitIdentifier: 9223372036854775807n, commitKind: kind,
     writerVersion: 'paimon-typescript-0.1.0', timeMillis: Math.max(Date.now(), (snap?.timeMillis ?? 0) + 1),
     totalRecordCount: total, deltaRecordCount: delta, nextRowId: 0,
-    ...(options.properties && { properties: { ...options.properties } }),
+    ...(options.properties && { properties: options.properties }),
   };
   await assertCurrent(io, schema, snap);
   options.signal?.throwIfAborted();

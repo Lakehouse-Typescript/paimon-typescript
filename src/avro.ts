@@ -7,28 +7,32 @@ import { decimalOptions, uniqueMap } from './values.js';
 
 const stringKey = (type: DataType) => /^(STRING|VARCHAR|CHAR)/.test(base(type));
 
-function record(name: string, fields: DataField[]): AvroNode {
+function record(name: string, fields: DataField[], names = new Set<string>()): AvroNode {
+  // Paimon joins field names with underscores, so a.b and a_b can share a name.
+  // Reserve record<N> for collisions. All ordinary child names contain an underscore.
+  if (names.has(name)) name = 'record' + names.size;
+  names.add(name);
   return {
     type: 'record', name,
     fields: fields.map(f => ({
-      name: f.name, type: avroType(f.type, name + '_' + f.name),
+      name: f.name, type: avroType(f.type, name + '_' + f.name, names),
       ...(!required(f.type) && { default: null }),
     })),
   };
 }
 
-function avroType(type: DataType, name: string): AvroSchema {
-  const result = avroValue(type, name);
+function avroType(type: DataType, name: string, names: Set<string>): AvroSchema {
+  const result = avroValue(type, name, names);
   return required(type) ? result : ['null', result];
 }
-function avroValue(type: DataType, name: string): AvroNode | string {
+function avroValue(type: DataType, name: string, names: Set<string>): AvroNode | string {
   if (typeof type !== 'string') {
-    if (type.fields) return record(name, type.fields);
-    if (type.element) return { type: 'array', items: avroType(type.element, name) };
-    if (stringKey(type.key!)) return { type: 'map', values: avroType(type.value!, name) };
+    if (type.fields) return record(name, type.fields, names);
+    if (type.element) return { type: 'array', items: avroType(type.element, name, names) };
+    if (stringKey(type.key!)) return { type: 'map', values: avroType(type.value!, name, names) };
     return { type: 'array', logicalType: 'map', items: record(name, [
       { id: 0, name: 'key', type: type.key! }, { id: 1, name: 'value', type: type.value! },
-    ]) };
+    ], names) };
   }
   const t = base(type);
   if (t === 'BOOLEAN' || t === 'FLOAT' || t === 'DOUBLE') return t.toLowerCase();

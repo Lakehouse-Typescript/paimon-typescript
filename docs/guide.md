@@ -69,6 +69,8 @@ for await (const row of current.scan({ where: { day: 20000 } })) {
 
 An equality object combines its fields with AND. It uses partition values and available file statistics for pruning. On fixed buckets with the default hash, supply every `bucketKey` field to select one bucket per matching partition. The default bucket key consists of the primary key fields outside the partition key. For example, on a table partitioned by `region` with primary key `['region', 'id']`, `where: { id: 7 }` selects one bucket in each region. Add `region: 'eu'` to search a single region.
 
+You can reuse a key or filter across concurrent reads. `get`, `count`, `plan` and `read` capture the selection when called. A lazy `scan` captures it on the first pull. The original abort signal stays active throughout the scan.
+
 Use synchronous callbacks for filters and updates. A filter receives a copy of the full logical row and returns `true` or `false`. An update callback returns an object with the columns to change. Each matching result keeps its original values until you explicitly update them.
 
 Primary-key scans merge versions before testing value predicates. `plan()` lists the candidate files and their paths, bucket numbers, sizes, and physical row counts. `count()` returns a logical count. Scan order follows file planning and bucket traversal.
@@ -93,7 +95,9 @@ Use plain objects with enumerable string keys for rows, nested rows, equality fi
 
 An `update` or `delete` predicate receives its own copy of the row. An update callback receives a fresh copy of the original row and returns the columns to change. Each result is captured before the next callback, so a callback can reuse nested values across rows.
 
-`overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering. Write options include `properties` for string commit metadata, `maxRowsPerFile` for output splitting, and an abort `signal`.
+`overwrite(rows)` replaces the full table, and `overwrite([])` clears it. `overwritePartitions(rows)` replaces only partitions represented in the input batch. `compact()` rewrites live data, preserving historical snapshots and sequence-field deletion ordering.
+
+Each write, including compaction, captures `maxRowsPerFile` and `properties` when called. Use a plain object with enumerable string keys and string values for commit metadata, such as `{ properties: { offset: '20' } }`. You can reuse the options for the next batch while this write is pending. The original `signal` stays active through the final check before snapshot publication.
 
 ## History, tags and changes
 

@@ -9,7 +9,8 @@ import { replayAppends } from './replay.js';
 import { newSchema, select, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
 import { copyValue, isColumnRecord, normalizeRow } from './values.js';
-import { assertCurrent, commit, groupKey, type Mutation, type Removal, type WriteOptions } from './write.js';
+import { assertCurrent, captureWriteOptions, commit, groupKey,
+  type CapturedWriteOptions, type Mutation, type Removal, type WriteOptions } from './write.js';
 
 type Name<R extends Row> = keyof R & string;
 
@@ -86,8 +87,9 @@ export class Table<R extends Row = Row> {
     return (await planFiles(this.#io, this.schema, (await this.#files()).files, q.possible)).map(p => p.file);
   }
   async *scan<K extends Name<R> = Name<R>>(options: ReadOptions<R, K> = {}): AsyncGenerator<Pick<R, K>> {
-    options.signal?.throwIfAborted();
-    yield* scan(this.#io, this.schema, (await this.#files()).files, options);
+    // The first pull owns the selection, including while the inventory loads.
+    const q = query(this.schema, options);
+    yield* scan<R, K>(this.#io, this.schema, (await this.#files()).files, q);
   }
   async read<K extends Name<R> = Name<R>>(options: ReadOptions<R, K> = {}): Promise<Pick<R, K>[]> {
     return Array.fromAsync(this.scan(options));
@@ -107,7 +109,7 @@ export class Table<R extends Row = Row> {
     return (await this.read({ where: key, limit: 1 }))[0] as R | undefined;
   }
 
-  async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: WriteOptions) {
+  async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: CapturedWriteOptions) {
     try {
       options.signal?.throwIfAborted();
       // Capture caller-owned rows, including nested values, before the first await.
@@ -119,9 +121,11 @@ export class Table<R extends Row = Row> {
     const snap = await commit(this.#io, this.schema, this.snapshot, await this.#files(), mutations, remove, kind, options);
     return new Table<R>(this.#io, this.schema, snap);
   }
-  async #insert(rows: readonly Input<R>[], mode: 'append' | 'upsert' | 'all' | 'partitions', options: WriteOptions) {
+  async #insert(rows: readonly Input<R>[], mode: 'append' | 'upsert' | 'all' | 'partitions', input: WriteOptions) {
     const mutations: Mutation[] = [];
+    let options: CapturedWriteOptions;
     try {
+      options = captureWriteOptions(input);
       if (mode === 'upsert') check(this.schema.primaryKeys.length, 'Upsert requires a primary key');
       if (mode === 'partitions') check(this.schema.partitionKeys.length, 'Expected a partitioned table');
       check(Array.isArray(rows), 'Expected an array of rows');
@@ -169,15 +173,15 @@ export class Table<R extends Row = Row> {
   }
 
   async #modify(where: Predicate<R>, patch: Partial<R> | ((row: Readonly<R>) => Partial<R>) | undefined,
-    options: WriteOptions) {
-    options.signal?.throwIfAborted();
+    input: WriteOptions) {
+    const options = captureWriteOptions(input);
     const q = query(this.schema, { where });
     const fixed = patch && typeof patch !== 'function' ? capturePatch(this.schema, patch) : undefined;
     // Callbacks can retain or edit nested values. Keep the row used for
     // tombstones, unchanged columns and surviving records private.
     const matches = (row: Row) => {
       options.signal?.throwIfAborted();
-      const match = q.test(typeof where === 'function' ? copyValue(row) as Row : row);
+      const match = q.test(row);
       options.signal?.throwIfAborted();
       return match;
     };
@@ -217,7 +221,8 @@ export class Table<R extends Row = Row> {
     return this.#write(changes, remove, keyed ? 'APPEND' : 'OVERWRITE', options);
   }
 
-  async compact(options: WriteOptions = {}): Promise<Table<R>> {
+  async compact(input: WriteOptions = {}): Promise<Table<R>> {
+    const options = captureWriteOptions(input);
     const files = (await this.#files()).files;
     const plans = await planFiles(this.#io, this.schema, files, () => true);
     const rows: Mutation[] = [];
@@ -250,9 +255,9 @@ export class Table<R extends Row = Row> {
         for (const entry of initial.files) live.set(identity(entry), entry);
       }
     }
-    const rows = (entries: Entry[]) => Array.fromAsync(scan<R, Name<R>>(
-      this.#io, this.schema, entries, signal ? { signal } : {},
-    )) as Promise<R[]>;
+    const all = query<R>(this.schema, signal ? { signal } : {});
+    const rows = (entries: Entry[]) =>
+      Array.fromAsync(scan<R, Name<R>>(this.#io, this.schema, entries, all)) as Promise<R[]>;
     for (let id = after + 1; id <= this.snapshotId; id++) {
       signal?.throwIfAborted();
       check(history.has(id), 'Missing snapshot ' + id + ' in change range', 'NOT_FOUND');
@@ -311,8 +316,9 @@ export async function createTable<const S extends Shape>(
 
 export async function openTable<R extends Row = Row>(location: Location, options: OpenOptions = {}): Promise<Table<R>> {
   const io = storage(location);
-  const snap = await resolveSnapshot(io, options);
-  const historical = options.snapshotId !== undefined || options.tag !== undefined || options.asOf !== undefined;
+  const { snapshotId, tag, asOf } = options;
+  const historical = snapshotId !== undefined || tag !== undefined || asOf !== undefined;
+  const snap = await resolveSnapshot(io, snapshotId, tag, asOf);
   const schemaId = historical ? snap?.schemaId : (await ids(io, 'schema')).at(-1);
   check(schemaId !== undefined, 'Paimon table not found', 'NOT_FOUND');
   return new Table<R>(io, await schemaAt(io, schemaId), snap);

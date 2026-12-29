@@ -26,8 +26,9 @@ function equality(fields: DataField[], condition?: Row) {
   if (!condition) return [];
   return select(fields, Object.keys(condition)).map(f => {
     check(typeof f.type === 'string', 'Use a predicate function for nested values');
-    check(condition[f.name] !== undefined, 'Undefined filter value for ' + f.name);
-    return { field: f, value: condition[f.name] === null ? null : normalize(f.type, condition[f.name], f.name) };
+    const value = condition[f.name];
+    check(value !== undefined, 'Undefined filter value for ' + f.name);
+    return { field: f, value: value === null ? null : normalize(f.type, value, f.name) };
   });
 }
 
@@ -83,7 +84,9 @@ function possible(schema: TableSchema, plan: Planned, equals: ReturnType<typeof 
 }
 
 export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R>) {
-  const { columns, limit, where } = options;
+  const { signal, limit, where } = options;
+  signal?.throwIfAborted();
+  const columns = options.columns?.slice();
   check(limit === undefined || (Number.isSafeInteger(limit) && limit >= 0), 'Expected a nonnegative limit');
   if (columns) select(schema.fields, columns);
   check(where === undefined || typeof where === 'function' || isColumnRecord(where),
@@ -95,10 +98,11 @@ export function query<R extends Row>(schema: TableSchema, options: ReadOptions<R
     ...optionFields(schema, 'sequence.field').map(f => f.name),
   ]) : undefined;
   return {
+    columns, limit, signal,
     fields: needed ? schema.fields.filter(f => needed.has(f.name)) : schema.fields,
     test: (row: Row) => {
       if (typeof where === 'function') {
-        const result = where(row as R);
+        const result = where(copyValue(row) as R);
         requireSynchronous(result, 'A predicate');
         check(typeof result === 'boolean', 'A predicate must return a boolean');
         return result;
@@ -203,18 +207,18 @@ export async function* merged(io: Storage, schema: TableSchema, plans: Planned[]
 }
 
 export async function* scan<R extends Row, K extends keyof R & string>(
-  io: Storage, schema: TableSchema, entries: Entry[], options: ReadOptions<R, K>,
+  io: Storage, schema: TableSchema, entries: Entry[], q: ReturnType<typeof query<R>>,
 ): AsyncGenerator<Pick<R, K>> {
-  const q = query(schema, options);
-  const callback = typeof options.where === 'function';
-  if (options.limit === 0) return;
+  const { columns, limit, signal } = q;
+  signal?.throwIfAborted();
+  if (limit === 0) return;
   const plans = await planFiles(io, schema, entries, q.possible);
   let count = 0;
-  for await (const { row, kind } of merged(io, schema, plans, q.fields, options.signal)) {
-    options.signal?.throwIfAborted();
-    if (kind % 2 || !q.test(callback ? copyValue(row) as Row : row)) continue;
-    options.signal?.throwIfAborted();
-    yield (options.columns ? project(row, options.columns) : row) as Pick<R, K>;
-    if (++count === options.limit) return;
+  for await (const { row, kind } of merged(io, schema, plans, q.fields, signal)) {
+    signal?.throwIfAborted();
+    if (kind % 2 || !q.test(row)) continue;
+    signal?.throwIfAborted();
+    yield (columns ? project(row, columns) : row) as Pick<R, K>;
+    if (++count === limit) return;
   }
 }

@@ -68,16 +68,17 @@ export async function snapshotAt(io: Storage, id: number | string): Promise<Snap
   return snap;
 }
 
-export async function resolveSnapshot(io: Storage, options: OpenOptions): Promise<Snapshot | undefined> {
-  const { snapshotId, tag, asOf } = options;
+export async function resolveSnapshot(
+  io: Storage, snapshotId?: number, tag?: string, asOf?: Date | number,
+): Promise<Snapshot | undefined> {
   check([snapshotId, tag, asOf].filter(x => x !== undefined).length <= 1, 'Choose one snapshot selector');
   if (tag !== undefined) {
     check((await io.list('tag')).includes('tag-' + component(tag)), 'Unknown tag ' + tag, 'NOT_FOUND');
     return snapshotAt(io, tag);
   }
+  const time = asOf === undefined ? undefined : Number(asOf);
   const history = await ids(io, 'snapshot');
-  if (asOf !== undefined) {
-    const time = Number(asOf);
+  if (time !== undefined) {
     check(Number.isSafeInteger(time), 'Invalid asOf timestamp');
     for (const id of history.reverse()) {
       const snap = await snapshotAt(io, id);
