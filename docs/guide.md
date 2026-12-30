@@ -146,6 +146,30 @@ Keep one fixed bucket layout per primary-key partition. After changing the bucke
 
 Each write, including compaction, captures `maxRowsPerFile` and `properties` when called. Use a plain object with enumerable string keys and string values for commit metadata, such as `{ properties: { offset: '20' } }`. You can reuse the options for the next batch while this write is pending. The original `signal` stays active through the final check before snapshot publication.
 
+### Resume a stream after filtering or compaction
+
+Save the next source offset with the rows it covers. Use a decimal string for
+64-bit offsets. Set `commitEmpty` on `append` or `upsert` to advance the cursor
+when a filter removes every row in a batch. The default keeps empty appends
+and upserts on the current snapshot.
+
+```ts
+const written = await table.append(selected, {
+  commitEmpty: true,
+  properties: { 'orders.next': String(nextOffset) },
+});
+const current = await written.refresh();
+const saved = await current.latestProperty('orders.next');
+if (saved) console.log(saved.snapshotId, BigInt(saved.value));
+```
+
+`latestProperty` checks the pinned snapshot first, then follows older snapshots
+until it reaches the latest matching write. A compacted table, a tag and an
+older snapshot each use their own end of history. The result is `undefined`
+when the complete history contains no match. Keep the history through the
+last checkpoint. A missing intermediate snapshot raises `NOT_FOUND` so the
+caller can restore the saved position before resuming.
+
 ## History, tags and changes
 
 ```ts

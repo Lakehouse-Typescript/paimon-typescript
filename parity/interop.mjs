@@ -221,8 +221,11 @@ async function verify(version) {
       const tagged = await t.at('native');
       assert.deepEqual(await Array.fromAsync(tagged.changes()), await Array.fromAsync((await t.at(1)).changes()));
       t = await t.compact();
+      t = await t.append([], { commitEmpty: true, properties: { 'source.offset': '9007199254740995' } });
+      const checkpoint = t.snapshotId;
       assert.deepEqual(java('append', path), strings(extended));
       t = await t.refresh();
+      assert.deepEqual(await t.latestProperty('source.offset'), { snapshotId: checkpoint, value: '9007199254740995' });
       assert.deepEqual(strings(await t.read()), strings(extended));
       console.log('Passed Java ' + version + ' ' + label + ' in both directions');
     }

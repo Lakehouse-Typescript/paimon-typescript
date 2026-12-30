@@ -16,14 +16,20 @@ export interface WriteOptions {
   signal?: AbortSignal;
 }
 
+export interface AppendOptions extends WriteOptions {
+  /** Publish a snapshot even when an append or upsert contains zero rows. */
+  commitEmpty?: boolean;
+}
+
 // A checkpoint belongs to the submitted batch. Only its cancellation signal stays live.
-export function captureWriteOptions({ signal, maxRowsPerFile = 100000, properties }: WriteOptions) {
+export function captureWriteOptions({ signal, maxRowsPerFile = 100000, properties }: WriteOptions, commitEmpty = false) {
   signal?.throwIfAborted();
+  check(typeof commitEmpty === 'boolean', 'Expected a boolean commitEmpty');
   check(Number.isSafeInteger(maxRowsPerFile) && maxRowsPerFile > 0, 'maxRowsPerFile must be a positive integer');
   check(properties === undefined || isColumnRecord(properties), 'Expected string properties');
   const metadata = properties && { ...properties };
   check(!metadata || Object.values(metadata).every(x => typeof x === 'string'), 'Expected string properties');
-  return { signal, maxRowsPerFile, properties: metadata };
+  return { signal, maxRowsPerFile, properties: metadata, commitEmpty };
 }
 export type CapturedWriteOptions = ReturnType<typeof captureWriteOptions>;
 
@@ -173,7 +179,8 @@ export async function commit(
   options.signal?.throwIfAborted();
   await assertCurrent(io, schema, snap);
   if (remove === 'all') remove = previous.files;
-  if (!mutations.length && (remove === 'partitions' || !remove.length)) return snap;
+  const checkpoint = kind === 'APPEND' && options.commitEmpty;
+  if (!mutations.length && (remove === 'partitions' || !remove.length) && !checkpoint) return snap;
   const groups = groupRows(schema, previous, mutations);
   if (kind === 'APPEND' && schema.primaryKeys.length) await checkBuckets(io, schema, previous, groups);
   if (remove === 'partitions') {

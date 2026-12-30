@@ -6,7 +6,7 @@ export { PaimonError, type ErrorCode } from './errors.js';
 export type { DataFile } from './manifest.js';
 export type { OpenOptions, Snapshot } from './metadata.js';
 export type { ReadOptions, Predicate } from './read.js';
-export type { WriteOptions } from './write.js';
+export type { AppendOptions, WriteOptions } from './write.js';
 export type { Change } from './changes.js';
 export type { SchemaChange } from './evolution.js';
 export { FileSystemCatalog } from './catalog.js';

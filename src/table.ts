@@ -11,7 +11,7 @@ import { newSchema, select, type CreateOptions, type Infer, type Input, type Row
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
 import { copyValue, isColumnRecord, normalizeRow } from './values.js';
 import { assertCurrent, captureWriteOptions, commit, groupKey,
-  type CapturedWriteOptions, type Mutation, type Removal, type WriteOptions } from './write.js';
+  type AppendOptions, type CapturedWriteOptions, type Mutation, type Removal, type WriteOptions } from './write.js';
 
 type Name<R extends Row> = keyof R & string;
 
@@ -127,6 +127,32 @@ export class Table<R extends Row = Row> {
     for (const id of history) result.push(await snapshotAt(this.#io, id));
     return result;
   }
+  /** Find the most recent write of a property at or before this snapshot. */
+  async latestProperty(key: string, signal?: AbortSignal): Promise<{ snapshotId: number; value: string } | undefined> {
+    check(typeof key === 'string' && key.length > 0, 'Expected a snapshot property name');
+    signal?.throwIfAborted();
+    const end = this.snapshot;
+    if (!end) return;
+    let found: { snapshotId: number; value: string } | undefined;
+    for (let id = end.id; id >= 1; id--) {
+      const snap = id === end.id ? end : await changeSnapshot(this.#io, id);
+      signal?.throwIfAborted();
+      if (snap.properties == null) continue;
+      valid(isColumnRecord(snap.properties), 'Invalid snapshot properties');
+      if (Object.hasOwn(snap.properties, key)) {
+        const value = snap.properties[key];
+        valid(typeof value === 'string', 'Invalid snapshot property ' + key);
+        found = { snapshotId: id, value };
+        break;
+      }
+    }
+    // A restore can reuse numeric IDs. Check the pinned end after reading any older descriptors.
+    if (end.id > 1 && found?.snapshotId !== end.id) {
+      checkCheckpoint(end, await changeSnapshot(this.#io, end.id), this.#tagged);
+      signal?.throwIfAborted();
+    }
+    return found;
+  }
   async schemas(): Promise<TableSchema[]> {
     const result = [];
     for (const id of await ids(this.#io, 'schema')) result.push(await schemaAt(this.#io, id));
@@ -202,11 +228,11 @@ export class Table<R extends Row = Row> {
     const snap = await commit(this.#io, this.schema, this.snapshot, await this.#files(), mutations, remove, kind, options);
     return new Table<R>(this.#io, this.schema, snap);
   }
-  async #insert(rows: readonly Input<R>[], mode: 'append' | 'upsert' | 'all' | 'partitions', input: WriteOptions) {
+  async #insert(rows: readonly Input<R>[], mode: 'append' | 'upsert' | 'all' | 'partitions', input: AppendOptions) {
     const mutations: Mutation[] = [];
     let options: CapturedWriteOptions;
     try {
-      options = captureWriteOptions(input);
+      options = captureWriteOptions(input, mode === 'append' || mode === 'upsert' ? input.commitEmpty : false);
       if (mode === 'upsert') check(this.schema.primaryKeys.length, 'Upsert requires a primary key');
       if (mode === 'partitions') check(this.schema.partitionKeys.length, 'Expected a partitioned table');
       check(Array.isArray(rows), 'Expected an array of rows');
@@ -227,10 +253,10 @@ export class Table<R extends Row = Row> {
       ? this.#write(mutations, [], 'APPEND', options)
       : this.#write(mutations, mode, 'OVERWRITE', options);
   }
-  append(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
+  append(rows: readonly Input<R>[], options: AppendOptions = {}): Promise<Table<R>> {
     return this.#insert(rows, 'append', options);
   }
-  upsert(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
+  upsert(rows: readonly Input<R>[], options: AppendOptions = {}): Promise<Table<R>> {
     return this.#insert(rows, 'upsert', options);
   }
   overwrite(rows: readonly Input<R>[], options: WriteOptions = {}): Promise<Table<R>> {
