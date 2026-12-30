@@ -2,7 +2,7 @@
 
 Store an event history or keep the latest version of each record in an Apache Paimon table. From Node.js, you can append rows, update records by primary key and follow changes across snapshots. Tables can use Parquet or Avro.
 
-Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -55,6 +55,10 @@ Each write returns a handle to a new snapshot. To look up one order with `get`, 
 Pass a directory to `createTable` to keep data on disk. The [table guide](docs/guide.md) covers local and S3 storage.
 
 ## Command line
+
+Run `npx paimon --help` for table commands or `npx paimon --version` to check the installed version.
+
+Use a directory on disk for the CLI examples. The two handles in the quick start share an in-memory table and live in the example process.
 
 With an existing table, run `npx paimon inspect ./my-table` or `npx paimon read ./my-table --limit 10`.
 
