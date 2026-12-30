@@ -5,7 +5,7 @@ import { check, observeRejectedInputs, requireSynchronous, valid } from './error
 import { changeSchema, type SchemaChange } from './evolution.js';
 import { applyEntry, deltaEntries, identity, inventory, type DataFile, type Entry, type Inventory } from './manifest.js';
 import { freeze, ids, json, resolveSnapshot, schemaAt, snapshotAt, type OpenOptions, type Snapshot } from './metadata.js';
-import { checkTimestampRange, merged, planFiles, query, scan, type Planned, type Predicate, type ReadOptions } from './read.js';
+import { checkTimestampRange, keyBatch, merged, planFiles, query, scan, type Planned, type Predicate, type ReadOptions } from './read.js';
 import { replayAppends } from './replay.js';
 import { newSchema, select, type CreateOptions, type Infer, type Input, type Row, type Shape, type TableSchema } from './schema.js';
 import { component, createFile, storage, type Location, type Storage } from './storage.js';
@@ -177,6 +177,24 @@ export class Table<R extends Row = Row> {
     check(names.length && names.length === Object.keys(key).length && names.every(n => Object.hasOwn(key, n)),
       'Provide exactly the primary key columns');
     return (await this.read({ where: key, limit: 1 }))[0] as R | undefined;
+  }
+
+  /** Return each visible match once, in first-request order across partitions and buckets. */
+  async getAll<K extends Name<R> = Name<R>>(keys: Iterable<Partial<R>>,
+    options: Pick<ReadOptions<R, K>, 'columns' | 'signal'> = {}): Promise<Pick<R, K>[]> {
+    const { fields, project, signal } = query<R>(this.schema, options);
+    const batch = keyBatch(this.schema, keys, signal);
+    if (!batch.size) return [];
+    const plans = (await this.#plans()).filter(batch.possible);
+    const found = new Array<Pick<R, K> | undefined>(batch.size);
+    for await (const { row, kind } of merged(this.#io, this.schema, plans, fields, signal, undefined, batch)) {
+      signal?.throwIfAborted();
+      if (kind % 2) continue;
+      const position = batch.position(row);
+      if (position !== undefined) found[position] = project(row) as Pick<R, K>;
+    }
+    signal?.throwIfAborted();
+    return found.filter(row => row !== undefined);
   }
 
   async #write(mutations: Mutation[], remove: Removal, kind: Snapshot['commitKind'], options: CapturedWriteOptions) {

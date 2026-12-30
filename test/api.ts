@@ -21,3 +21,10 @@ await t.append([{ id: 2n, tags: [] }]);
 await t.read({ columns: ['unknown'] });
 // @ts-expect-error wrong predicate type
 await t.read({ where: { id: '2' } });
+
+const labels: { label: string | null }[] = await first.getAll([{ id }], { columns: ['label'] });
+void labels;
+// @ts-expect-error wrong batch key type
+await first.getAll([{ id: '2' }]);
+// @ts-expect-error unknown batch projection
+await first.getAll([{ id }], { columns: ['missing'] });

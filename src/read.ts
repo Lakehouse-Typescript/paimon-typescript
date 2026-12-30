@@ -8,7 +8,7 @@ import { parquetRows } from './parquet.js';
 import { base, bucketFields, keys, optionFields, parameters, required, select,
   type DataField, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
-import { compare, convertValue, copyValue, isColumnRecord, normalize, rowConverter, rowProjector } from './values.js';
+import { compare, convertValue, copyValue, isColumnRecord, normalize, normalizeRow, rowConverter, rowProjector } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
 
 export type Predicate<R extends Row> = Partial<R> | ((row: R) => boolean);
@@ -127,6 +127,77 @@ function fileFilter(schema: TableSchema, source: TableSchema, equals: ReturnType
       return false;
     }
     return true;
+  };
+}
+
+interface Requests {
+  positions: Map<KeyId, number>;
+  keys: Row[];
+  selectors: Map<TableSchema, (plan: Planned) => boolean>;
+}
+
+// Reuse the scalar lookup's statistics for short lists. For large batches,
+// hash the requested keys just once per source schema instead of testing
+// every key against every file. Unknown bucket layouts stay eligible.
+function batchSelector(schema: TableSchema, source: TableSchema, requests: Row[]) {
+  const fields = select(schema.fields, schema.primaryKeys);
+  const conditions = (row: Row) => fields.map(field => ({ field, value: row[field.name] }));
+  if (requests.length <= 8) {
+    const selectors = requests.map(row => fileFilter(schema, source, conditions(row)));
+    return (plan: Planned) => selectors.some(test => test(plan));
+  }
+  const count = Number(source.options.bucket);
+  if (!(count > 1)) return () => true;
+  const buckets = new Set<number>();
+  for (const row of requests) {
+    const bucket = lookupBucket(source, conditions(row));
+    if (bucket === null) return () => true;
+    buckets.add(bucket);
+    if (buckets.size === count) return () => true;
+  }
+  return ({ file }: Planned) => file.totalBuckets !== count || file.bucket >= count || buckets.has(file.bucket);
+}
+
+export function keyBatch(schema: TableSchema, input: Iterable<Row>, signal?: AbortSignal) {
+  check(schema.primaryKeys.length, 'Batch lookup requires a primary key');
+  check(input && typeof input !== 'string' && typeof input[Symbol.iterator] === 'function', 'Expected a list of keys');
+  const primary = select(schema.fields, schema.primaryKeys);
+  const partition = select(schema.fields, schema.partitionKeys);
+  const partitionOf = partition.length ? keyReader(partition) : () => '';
+  const idOf = keyReader(keys(schema));
+  const groups = new Map<KeyId, Requests>();
+  let size = 0;
+  for (const key of input) {
+    signal?.throwIfAborted();
+    // Capture before the next pull, including byte ranges in a reused key.
+    const row = normalizeRow(primary, key, 'key.');
+    const part = partitionOf(row);
+    let group = groups.get(part);
+    if (!group) {
+      group = { positions: new Map(), keys: [], selectors: new Map() };
+      groups.set(part, group);
+    }
+    const id = idOf(row);
+    if (!group.positions.has(id)) {
+      group.positions.set(id, size++);
+      group.keys.push(row);
+    }
+  }
+  signal?.throwIfAborted();
+  return {
+    size,
+    positions: (row: Row) => groups.get(partitionOf(row))!.positions,
+    position: (row: Row) => groups.get(partitionOf(row))?.positions.get(idOf(row)),
+    possible: (plan: Planned) => {
+      const group = groups.get(partitionOf(plan.file.partition));
+      if (!group) return false;
+      let selector = group.selectors.get(plan.source);
+      if (!selector) {
+        selector = batchSelector(schema, plan.source, group.keys);
+        group.selectors.set(plan.source, selector);
+      }
+      return selector(plan);
+    },
   };
 }
 
@@ -271,7 +342,7 @@ export async function checkTimestampRange(io: Storage, before: TableSchema, afte
 }
 
 export async function* merged(io: Storage, schema: TableSchema, plans: Planned[], fields: DataField[],
-  signal?: AbortSignal, earlyFilters?: EarlyFilters) {
+  signal?: AbortSignal, earlyFilters?: EarlyFilters, batch?: ReturnType<typeof keyBatch>) {
   if (!schema.primaryKeys.length) {
     for (const plan of plans) yield* physical(io, plan, fields, signal, earlyFilters);
     return;
@@ -286,10 +357,12 @@ export async function* merged(io: Storage, schema: TableSchema, plans: Planned[]
     groups.set(id, group);
   }
   for (const group of groups.values()) {
+    const wanted = batch?.positions(group[0]!.file.partition);
     const latest = new Map<KeyId, VersionedRow>();
     for (const plan of group) {
       for await (const current of physical(io, plan, fields, signal, earlyFilters)) {
         const id = keyOf(current.row);
+        if (wanted && !wanted.has(id)) continue;
         const previous = latest.get(id);
         if (!previous || wins(current, previous)) latest.set(id, current);
       }

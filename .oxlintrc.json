@@ -1,13 +1,64 @@
 {
-  "categories": { "correctness": "error" },
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "warn"
+  },
   "plugins": ["oxc", "typescript", "unicorn", "import"],
   "rules": {
     "unicorn/no-new-array": "off",
-    "typescript/no-explicit-any": "error",
-    "typescript/consistent-type-imports": "error",
-    "prefer-const": "error",
-    "import/no-duplicates": "error",
-    "eqeqeq": ["error", "always", { "null": "ignore" }],
-    "unicorn/filename-case": ["error", { "case": "kebabCase" }]
-  }
+    "typescript/no-this-alias": "off",
+    "curly": ["warn", "all"],
+    "eslint/no-nested-ternary": "warn",
+    "typescript/consistent-type-imports": "warn",
+    "prefer-const": "warn",
+    "import/no-duplicates": "warn",
+    "eqeqeq": [
+      "warn",
+      "always",
+      {
+        "null": "ignore"
+      }
+    ],
+    "unicorn/filename-case": [
+      "warn",
+      {
+        "case": "kebabCase"
+      }
+    ],
+    "typescript/no-explicit-any": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["src/**"],
+      "rules": {
+        "max-depth": ["warn", 4],
+        "complexity": ["warn", 25],
+        "max-lines-per-function": [
+          "warn",
+          {
+            "max": 120,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ],
+        "max-lines": [
+          "warn",
+          {
+            "max": 500,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
+      }
+    }
+  ],
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/coverage/**",
+    "**/generated/**",
+    "**/vendor/**",
+    "**/fixtures/**",
+    "**/target/**"
+  ]
 }

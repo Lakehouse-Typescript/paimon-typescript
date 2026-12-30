@@ -93,6 +93,29 @@ Reuse a table handle for repeated lookups. It resolves the file paths and histor
 
 For wide tables, equality filters resolve column IDs once per historical schema and read just the matching statistics. A filter can use a different set of columns from your projection.
 
+## Look up a batch of primary keys
+
+Pass complete keys to `getAll()`. Each visible key appears once in first-request order.
+The reader shares data files across requests and resolves revisions and deletes
+before projecting the requested columns.
+
+```ts
+const trips = await createTable('./trips', {
+  city: s.string(), id: s.bigint(), fare: s.int(), revision: s.int(),
+}, { partitionBy: 'city', primaryKey: ['city', 'id'], sequenceField: 'revision' });
+const oslo = { city: 'Oslo', id: 9007199254740993n };
+const berlin = { city: 'Berlin', id: 9007199254740993n };
+const latest = await trips.upsert([
+  { ...oslo, fare: 105, revision: 2 }, { ...berlin, fare: 90, revision: 1 },
+]);
+const fares = await latest.getAll([berlin, oslo, berlin], { columns: ['fare'] });
+// [{ fare: 90 }, { fare: 105 }]
+```
+
+Use `get(key)` for a single row. Both calls use the snapshot of the table handle.
+An iterable can supply keys in batches, and `getAll` accepts an `AbortSignal` through
+its `signal` option.
+
 ## Change data
 
 Choose `primaryKey` for deduplication. Include all partition columns and at least one additional key column. The default is a single fixed bucket. Set `bucket` to distribute keys, and `bucketKey` to choose a subset of the non-partition primary key.
