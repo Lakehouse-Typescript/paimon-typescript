@@ -99,6 +99,11 @@ Pass complete keys to `getAll()`. Each visible key appears once in first-request
 The reader shares data files across requests and resolves revisions and deletes
 before projecting the requested columns.
 
+For large batches, `getAll` checks the requested keys against file statistics
+within each partition and bucket. It can skip files in the gaps between
+requested keys. If a file's statistics are incomplete or inconsistent, the
+reader uses the reliable leading key columns or reads the file.
+
 ```ts
 const trips = await createTable('./trips', {
   city: s.string(), id: s.bigint(), fare: s.int(), revision: s.int(),

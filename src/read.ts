@@ -1,14 +1,15 @@
 import type { RangeFile } from 'parquet-typescript';
 import { avroRows } from './avro.js';
-import { binaryFieldReader, bucketFor, keyReader, type KeyId } from './binary.js';
+import { binaryFieldReader, bucketFor, decodeRow, keyReader, type KeyId } from './binary.js';
 import { check, PaimonError, requireSynchronous, supported, valid } from './errors.js';
 import { describe, type DataFile, type Entry, type FileMeta } from './manifest.js';
 import { schemaAt } from './metadata.js';
 import { parquetRows } from './parquet.js';
 import { base, bucketFields, keys, optionFields, parameters, required, select,
-  type DataField, type Row, type TableSchema } from './schema.js';
+  type DataField, type DataType, type Row, type TableSchema } from './schema.js';
 import type { Storage } from './storage.js';
-import { compare, convertValue, copyValue, isColumnRecord, normalize, normalizeRow, rowConverter, rowProjector } from './values.js';
+import { compare, compareRows, convertValue, copyValue, isColumnRecord, normalize, normalizeRow,
+  rowConverter, rowProjector } from './values.js';
 import { groupKey, newer, type VersionedRow } from './write.js';
 
 export type Predicate<R extends Row> = Partial<R> | ((row: R) => boolean);
@@ -34,17 +35,18 @@ function equality(fields: DataField[], condition?: Row) {
   });
 }
 
-function lookupBucket(source: TableSchema, equals: ReturnType<typeof equality>): number | null {
-  if ((source.options['bucket-function.type'] ?? 'default') !== 'default') return null;
-  const fields = bucketFields(source);
-  if (!fields.length) return null;
-  const row: Row = Object.create(null);
-  for (const field of fields) {
-    const condition = equals.find(e => e.field.id === field.id);
-    if (!condition || condition.field.type !== field.type) return null;
-    row[field.name] = condition.value;
+// Hash in the source bucket order, using the current names for renamed fields.
+function bucketHash(source: TableSchema, available: DataField[]) {
+  const count = Number(source.options.bucket);
+  if (!(count > 1) || (source.options['bucket-function.type'] ?? 'default') !== 'default') { return; }
+  const fields: DataField[] = [];
+  for (const old of bucketFields(source)) {
+    const field = available.find(f => f.id === old.id);
+    if (!field || field.type !== old.type) { return; }
+    fields.push(field);
   }
-  return bucketFor(fields, row, Number(source.options.bucket));
+  if (!fields.length) { return; }
+  return (row: Row) => bucketFor(fields, row, count);
 }
 
 // A restored file can have intact rows and conflicting column statistics.
@@ -76,6 +78,18 @@ function statisticsFor(fields: DataField[], file: FileMeta, keyed: boolean) {
   };
 }
 
+function inRange(type: DataType, value: unknown, lower: unknown, upper: unknown) {
+  return (lower == null || compare(type, lower, value) <= 0) &&
+    (upper == null || compare(type, upper, value) >= 0);
+}
+
+// A missed tombstone can resurrect an older row. The first and last keys
+// are actual rows, so each component must fit its own bounds before pruning.
+function fitsKeys(fields: DataField[], file: FileMeta, i: number, lower: unknown, upper: unknown) {
+  const fits = (value: unknown) => value != null && inRange(fields[i]!.type, value, lower, upper);
+  return fits(binaryFieldReader(fields, file._MIN_KEY)(i)) && fits(binaryFieldReader(fields, file._MAX_KEY)(i));
+}
+
 // Resolve predicate columns by ID once per source schema, across all its files.
 function fileFilter(schema: TableSchema, source: TableSchema, equals: ReturnType<typeof equality>) {
   const keyed = schema.primaryKeys.length > 0;
@@ -84,14 +98,13 @@ function fileFilter(schema: TableSchema, source: TableSchema, equals: ReturnType
   const tests = equals.filter(({ field }) => !keyed || schema.primaryKeys.includes(field.name))
     .map(({ field, value }) => ({ field, value, index: fields.findIndex(f => f.id === field.id) }));
   const count = Number(source.options.bucket);
-  const bucket = count > 1 ? lookupBucket(source, equals) : null;
+  const hash = bucketHash(source, equals.map(e => e.field));
+  const bucket = hash?.(Object.fromEntries(equals.map(e => [e.field.name, e.value])));
   return ({ file, entry }: Planned) => {
     // Each file carries its original bucket count. Fall back to statistics for mixed layouts.
-    if (bucket !== null && file.totalBuckets === count && file.bucket < count && bucket !== file.bucket) return false;
+    if (bucket !== undefined && file.totalBuckets === count && file.bucket < count && bucket !== file.bucket) { return false; }
     const metadata = entry._FILE;
     let stats: ReturnType<typeof statisticsFor>;
-    let first: ReturnType<typeof binaryFieldReader> | undefined;
-    let last: ReturnType<typeof binaryFieldReader> | undefined;
     for (const { field, value, index: i } of tests) {
       if (Object.hasOwn(file.partition, field.name)) {
         if (compare(field.type, file.partition[field.name], value)) return false;
@@ -112,18 +125,8 @@ function fileFilter(schema: TableSchema, source: TableSchema, equals: ReturnType
       const old = fields[i]!;
       const lower = convertValue(old.type, field.type, bounds.lower);
       const upper = convertValue(old.type, field.type, bounds.upper);
-      if ((lower == null || compare(field.type, lower, value) <= 0) &&
-          (upper == null || compare(field.type, upper, value) >= 0)) continue;
-      if (keyed) {
-        // A missed tombstone can resurrect an older row. The first and last
-        // keys are actual rows, so each component must fit its own bounds.
-        first ??= binaryFieldReader(fields, metadata._MIN_KEY);
-        last ??= binaryFieldReader(fields, metadata._MAX_KEY);
-        const fits = (v: unknown) => v != null &&
-          (bounds.lower == null || compare(old.type, bounds.lower, v) <= 0) &&
-          (bounds.upper == null || compare(old.type, bounds.upper, v) >= 0);
-        if (!fits(first(i)) || !fits(last(i))) continue;
-      }
+      if (inRange(field.type, value, lower, upper)) { continue; }
+      if (keyed && !fitsKeys(fields, metadata, i, bounds.lower, bounds.upper)) { continue; }
       return false;
     }
     return true;
@@ -136,26 +139,78 @@ interface Requests {
   selectors: Map<TableSchema, (plan: Planned) => boolean>;
 }
 
-// Reuse the scalar lookup's statistics for short lists. For large batches,
-// hash the requested keys just once per source schema instead of testing
-// every key against every file. Unknown bucket layouts stay eligible.
-function batchSelector(schema: TableSchema, source: TableSchema, requests: Row[]) {
-  const fields = select(schema.fields, schema.primaryKeys);
-  const conditions = (row: Row) => fields.map(field => ({ field, value: row[field.name] }));
-  if (requests.length <= 8) {
-    const selectors = requests.map(row => fileFilter(schema, source, conditions(row)));
+// Each key lies between the tuples of column minima and maxima. Searching
+// tuples keeps (tenant, id) together when several tenants share a bucket.
+function batchRanges(fields: DataField[], order: DataField[], requests: Row[]) {
+  let sorted: Row[] | undefined;
+  return ({ entry }: Planned) => {
+    const file = entry._FILE;
+    const stats = statisticsFor(fields, file, true);
+    if (!stats) { return true; }
+    const lower: Row = Object.create(null);
+    const upper: Row = Object.create(null);
+    // The full sort order is also valid for any leading columns we can trust.
+    const prefix: DataField[] = [];
+    for (const [i, field] of order.entries()) {
+      const bounds = stats(i);
+      if (bounds?.lower == null || bounds.upper == null) { break; }
+      if (!fitsKeys(fields, file, i, bounds.lower, bounds.upper)) { break; }
+      lower[field.name] = convertValue(fields[i]!.type, field.type, bounds.lower);
+      upper[field.name] = convertValue(fields[i]!.type, field.type, bounds.upper);
+      prefix.push(field);
+    }
+    if (!prefix.length) { return true; }
+    // Find the first request at or above the lower bound. Keep request order
+    // separate from the sorted view, which is shared by all files in the bucket.
+    sorted ??= requests.toSorted((a, b) => compareRows(order, a, b));
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (compareRows(prefix, sorted[mid]!, lower) < 0) { lo = mid + 1; }
+      else { hi = mid; }
+    }
+    return lo < sorted.length && compareRows(prefix, sorted[lo]!, upper) <= 0;
+  };
+}
+
+function bucketRanges(primary: DataField[], source: TableSchema, fields: DataField[], requests: Row[]) {
+  const order: DataField[] = [];
+  for (const old of fields) {
+    const field = primary.find(f => f.id === old.id);
+    if (!field) { return () => true; }
+    order.push(field);
+  }
+  const hash = bucketHash(source, primary);
+  if (!hash) { return batchRanges(fields, order, requests); }
+  const count = Number(source.options.bucket);
+  const selectors = new Map<number, ReturnType<typeof batchRanges>>();
+  for (const [bucket, group] of Map.groupBy(requests, hash)) {
+    selectors.set(bucket, batchRanges(fields, order, group));
+  }
+  return (plan: Planned) => {
+    const { bucket, totalBuckets } = plan.file;
+    if (totalBuckets !== count || bucket >= count) { return true; }
+    return selectors.get(bucket)?.(plan) ?? false;
+  };
+}
+
+function batchSelector(schema: TableSchema, source: TableSchema, primary: DataField[], group: Requests) {
+  const fields = keys(source);
+  // For a few composite keys, test the exact combinations of columns.
+  if (group.keys.length === 1 || (fields.length > 1 && group.keys.length <= 8)) {
+    const conditions = (row: Row) => primary.map(field => ({ field, value: row[field.name] }));
+    const selectors = group.keys.map(row => fileFilter(schema, source, conditions(row)));
     return (plan: Planned) => selectors.some(test => test(plan));
   }
-  const count = Number(source.options.bucket);
-  if (!(count > 1)) return () => true;
-  const buckets = new Set<number>();
-  for (const row of requests) {
-    const bucket = lookupBucket(source, conditions(row));
-    if (bucket === null) return () => true;
-    buckets.add(bucket);
-    if (buckets.size === count) return () => true;
-  }
-  return ({ file }: Planned) => file.totalBuckets !== count || file.bucket >= count || buckets.has(file.bucket);
+  // Dense batches often need every file. A hit on the first key proves we
+  // can keep that file without hashing or sorting the whole request list.
+  const idOf = keyReader(fields);
+  let matches: ReturnType<typeof bucketRanges> | undefined;
+  return (plan: Planned) => {
+    if (!matches && group.positions.has(idOf(decodeRow(fields, plan.entry._FILE._MIN_KEY)))) { return true; }
+    matches ??= bucketRanges(primary, source, fields, group.keys);
+    return matches(plan);
+  };
 }
 
 export function keyBatch(schema: TableSchema, input: Iterable<Row>, signal?: AbortSignal) {
@@ -193,7 +248,7 @@ export function keyBatch(schema: TableSchema, input: Iterable<Row>, signal?: Abo
       if (!group) return false;
       let selector = group.selectors.get(plan.source);
       if (!selector) {
-        selector = batchSelector(schema, plan.source, group.keys);
+        selector = batchSelector(schema, plan.source, primary, group);
         group.selectors.set(plan.source, selector);
       }
       return selector(plan);

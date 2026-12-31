@@ -63,6 +63,57 @@ for (const fileFormat of ['parquet', 'avro']) {
     assert.deepEqual(io.files, [plans[0].path]);
   });
 
+  test(fileFormat + ' sparse batches skip gaps between requested keys, including across revisions', async () => {
+    const io = new ReadLog();
+    const start = await createTable(io, fields, { ...keys, fileFormat, bucket: 1 });
+    const rows = Array.from({ length: 50 }, (_, cost) => ({
+      city: city[0], id: 9007199254740992n + BigInt(cost * 20), revision: 1, cost,
+    }));
+    rows[0].id = low;
+    rows[49].id = high;
+    const first = await start.upsert(rows, { maxRowsPerFile: 5 });
+    const pick = indices => indices.map(i => key(rows[i]));
+    const requested = pick([49, 0, 1, 5, 6, 7, 8, 9, 45, 49]);
+    assert.deepEqual(await first.getAll(requested), [49, 0, 1, 5, 6, 7, 8, 9, 45].map(i => rows[i]));
+    assert.equal(io.files.length, 3);
+
+    const deleted = await first.delete(key(rows[6]));
+    const latest = await deleted.upsert([{ ...rows[6], revision: 0 }, { ...rows[45], revision: 3, cost: 999 }]);
+    io.files.length = 0;
+    const expected = [49, 0, 1, 5, 7, 8, 9].map(i => ({ cost: rows[i].cost }));
+    assert.deepEqual(await latest.getAll(requested, { columns: ['cost'] }), [...expected, { cost: 999 }]);
+    assert.equal(io.files.length, 5);
+    io.files.length = 0;
+    // Absent keys lie between files, inside the table's overall range.
+    const missing = Array.from({ length: 10 }, (_, i) => ({ city: city[0], id: rows[9].id + BigInt(i + 1) }));
+    assert.deepEqual(await first.getAll(missing), []);
+    assert.deepEqual(io.files, []);
+    // The later upsert spans the gap, so its file still needs a read.
+    assert.deepEqual(await latest.getAll(missing), []);
+    assert.equal(io.files.length, 1);
+  });
+
+  test(fileFormat + ' large composite batches prune within each bucket using historical field IDs', async () => {
+    const io = new ReadLog();
+    const start = await createTable(io, { tenant: s.int(), original: s.int(), value: s.string() },
+      { primaryKey: ['tenant', 'original'], bucketKey: 'tenant', bucket: 3, fileFormat });
+    // Tenants 1 and 3 share a bucket. They request disjoint ID ranges.
+    const rows = [1, 2, 3].flatMap(tenant => Array.from({ length: 60 }, (_, original) =>
+      ({ tenant, original, value: tenant + '-' + original })));
+    const first = await start.upsert(rows, { maxRowsPerFile: 10 });
+    const schema = structuredClone(first.schema);
+    schema.id++;
+    schema.fields[1].name = 'id';
+    schema.primaryKeys[1] = 'id';
+    await io.create('schema/schema-1', Buffer.from(JSON.stringify(schema)));
+    const current = await openTable(io);
+    const requests = [1, 2, 3].flatMap(tenant => Array.from({ length: 10 }, (_, i) =>
+      ({ tenant, id: (tenant - 1) * 20 + i }))).reverse();
+    assert.deepEqual(await current.getAll(requests, { columns: ['value'] }),
+      requests.map(({ tenant, id }) => ({ value: tenant + '-' + id })));
+    assert.equal(io.files.length, 3);
+  });
+
   test(fileFormat + ' getAll captures each binary key before the iterator reuses it', async () => {
     const io = new ReadLog();
     const table = await createTable(io, { id: s.bytes(), value: s.string() }, { fileFormat, primaryKey: 'id' });

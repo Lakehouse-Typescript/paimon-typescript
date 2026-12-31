@@ -39,7 +39,7 @@ function track(io) {
 
 for (const fileFormat of ['avro', 'parquet']) {
   test(fileFormat + ' contradictory key statistics keep tombstones visible to reads and mutations', async () => {
-    for (const defect of ['inverted', 'nulls', 'narrow', 'truncated']) {
+    for (const defect of ['inverted', 'nulls', 'narrow', 'narrow-max', 'truncated']) {
       const io = new MemoryStorage();
       const table = await createTable(io, { id: s.int(), label: s.string() }, { primaryKey: 'id', fileFormat });
       const rows = [1, 2, 3].map(id => ({ id, label: 'row' + id }));
@@ -48,15 +48,30 @@ for (const fileFormat of ['avro', 'parquet']) {
         if (defect === 'inverted') [stats._MIN_VALUES, stats._MAX_VALUES] = [stats._MAX_VALUES, stats._MIN_VALUES];
         if (defect === 'nulls') stats._NULL_COUNTS[0] = 2n;
         if (defect === 'narrow') stats._MIN_VALUES = stats._MAX_VALUES;
+        if (defect === 'narrow-max') { stats._MAX_VALUES = stats._MIN_VALUES; }
         if (defect === 'truncated') stats._MAX_VALUES = new Uint8Array(1);
       });
       assert.deepEqual(await recovered.read(), [rows[2]]);
       assert.equal(await recovered.get({ id: 1 }), undefined);
+      const batch = Array.from({ length: 9 }, (_, i) => ({ id: i + 2 }));
+      assert.deepEqual(await recovered.getAll(batch), [rows[2]]);
       assert.equal(await recovered.count({ id: 1 }), 0);
       assert.equal((await recovered.update({ id: 1 }, { label: 'revived' })).snapshotId, current.snapshotId);
       assert.equal((await recovered.delete({ id: 1 })).snapshotId, current.snapshotId);
       assert.deepEqual(await (await recovered.compact()).read(), [rows[2]]);
     }
+  });
+
+  test(fileFormat + ' batch lookups use a reliable key prefix when later statistics disagree', async () => {
+    const io = new MemoryStorage();
+    const start = await createTable(io, { tenant: s.int(), id: s.int() }, { primaryKey: ['tenant', 'id'], fileFormat });
+    const rows = [1, 2, 3].flatMap(tenant => [1, 2, 3, 4].map(id => ({ tenant, id })));
+    const first = await start.upsert(rows, { maxRowsPerFile: 2 });
+    const table = await restored(io, first, file => { file._KEY_STATS._NULL_COUNTS[1] = 1n; });
+    const paths = track(io);
+    const requests = Array.from({ length: 10 }, (_, i) => ({ tenant: 2, id: i + 4 }));
+    assert.deepEqual(await table.getAll(requests), [{ tenant: 2, id: 4 }]);
+    assert.equal(paths.length, 2);
   });
 
   test(fileFormat + ' each composite key component can prune independently', async () => {
