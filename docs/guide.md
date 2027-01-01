@@ -100,9 +100,9 @@ The reader shares data files across requests and resolves revisions and deletes
 before projecting the requested columns.
 
 For large batches, `getAll` checks the requested keys against file statistics
-within each partition and bucket. It can skip files in the gaps between
-requested keys. If a file's statistics are incomplete or inconsistent, the
-reader uses the reliable leading key columns or reads the file.
+within each partition and bucket. It can skip files between
+requested keys. The reader uses as many leading key columns as the statistics
+reliably cover and reads the file when it needs more information.
 
 ```ts
 const trips = await createTable('./trips', {
@@ -171,7 +171,7 @@ if (saved) console.log(saved.snapshotId, BigInt(saved.value));
 `latestProperty` checks the pinned snapshot first, then follows older snapshots
 until it reaches the latest matching write. A compacted table, a tag and an
 older snapshot each use their own end of history. The result is `undefined`
-when the complete history contains no match. Keep the history through the
+when the search reaches the end of the full history without a match. Keep the history through the
 last checkpoint. A missing intermediate snapshot raises `NOT_FOUND` so the
 caller can restore the saved position before resuming.
 
