@@ -2,7 +2,7 @@
 
 Store an event history or keep the latest version of each record in an Apache Paimon table. From Node.js, you can append rows, update records by primary key and follow changes across snapshots. Tables can use Parquet or Avro.
 
-Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -63,3 +63,15 @@ Use a directory on disk for the CLI examples. The two handles in the quick start
 With an existing table, run `npx paimon inspect ./my-table` or `npx paimon read ./my-table --limit 10`.
 
 [CLI examples](docs/cli.md) · [Format compatibility](docs/compatibility.md)
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `paimon` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/paimon" --version
+```

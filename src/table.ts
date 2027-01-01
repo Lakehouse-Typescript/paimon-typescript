@@ -451,3 +451,5 @@ export async function openTable<R extends Row = Row>(location: Location, options
   check(schemaId !== undefined, 'Paimon table not found', 'NOT_FOUND');
   return new Table<R>(io, await schemaAt(io, schemaId), snap, tag !== undefined);
 }
+
+export type { Name as ColumnName };

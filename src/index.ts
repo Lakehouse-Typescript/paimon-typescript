@@ -1,4 +1,4 @@
-export { createTable, openTable, Table, type WatchOptions } from './table.js';
+export { createTable, openTable, Table, type WatchOptions, type ColumnName } from './table.js';
 export { s, type Infer, type Input, type Column, type Shape, type Row, type CreateOptions,
   type TableSchema, type DataType, type DataField } from './schema.js';
 export { LocalStorage, MemoryStorage, type Storage, type Location } from './storage.js';
