@@ -1,5 +1,7 @@
 # Format compatibility
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md) · [Guide](guide.md)
+
 The implementation follows the [Apache Paimon storage specification](https://paimon.apache.org/docs/2.1/concepts/spec/) and checks the resulting files with Apache Paimon's Java reader and writer.
 
 | Area | Implemented layouts and behavior |

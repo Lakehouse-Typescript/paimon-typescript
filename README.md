@@ -2,7 +2,7 @@
 
 Store an event history or keep the latest version of each record in an Apache Paimon table. From Node.js, you can append rows, update records by primary key and follow changes across snapshots. Tables can use Parquet or Avro.
 
-Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.15+ · [`paimon-typescript` on npm](https://www.npmjs.com/package/paimon-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/paimon-typescript/blob/main/docs/guide.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 ## Quick start
 
@@ -64,9 +64,24 @@ With an existing table, run `npx paimon inspect ./my-table` or `npx paimon read 
 
 [CLI examples](docs/cli.md) · [Format compatibility](docs/compatibility.md)
 
+## Run the example locally
+
+From the repository root, run `npm run demo` after installing dependencies to try the [local example](examples/quickstart.mjs). Follow order 7 from `placed` to `shipped`.
+
 ## Install from source
 
-From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `paimon` CLI.
+### Run the local CLI
+
+After `npm install` and `npm run build` in the repository root, use these commands to see the options and version for `paimon`.
+
+```sh
+npm run --silent cli -- --help
+npm run --silent cli -- --version
+```
+
+### Test the npm archive
+
+Pack the checkout and install the archive in a temporary project. The final command prints the version of `paimon` from that project.
 
 ```sh
 npm install

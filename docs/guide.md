@@ -1,5 +1,9 @@
 # Working with Paimon tables
 
+[Project overview](../README.md) · [Quick start](../README.md#quick-start) · [CLI](../README.md#command-line) · [Features](../FEATURES.md)
+
+[Table handles](#table-handles) · [Values](#values) · [Plan and scan](#plan-and-scan) · [Look up a batch of primary keys](#look-up-a-batch-of-primary-keys) · [Change data](#change-data) · [History, tags and changes](#history-tags-and-changes) · [Evolve the schema](#evolve-the-schema) · [Local warehouses and S3](#local-warehouses-and-s3) · [Concurrency and resource use](#concurrency-and-resource-use)
+
 ## Table handles
 
 Use a directory, a file URL, or a storage object for the table location. Each handle represents one schema and snapshot. A new table starts with schema ID 0. Its first data commit creates snapshot 1.

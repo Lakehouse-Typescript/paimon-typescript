@@ -1,6 +1,6 @@
 # Paimon TypeScript features
 
-[Quick start](README.md#quick-start) · [Project overview](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](docs/guide.md)
 
 - **[Create a table](README.md#quick-start)** Partition an orders table and identify each row by its primary key.
 - **[Select a table type](README.md#workflows)** Append event histories or update records by key.
